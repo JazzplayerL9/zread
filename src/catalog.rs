@@ -210,7 +210,8 @@ fn extract_schema_names(html: &str) -> Vec<String> {
     let mut names = Vec::new();
     for part in html.split(marker).skip(1) {
         if let Some((raw, _)) = part.split_once("</span>") {
-            let decoded = decode_basic_entities(raw.trim());
+            let stripped = strip_inline_tags(raw);
+            let decoded = decode_basic_entities(stripped.trim());
             if !decoded.is_empty() {
                 names.push(decoded);
             }
@@ -219,13 +220,63 @@ fn extract_schema_names(html: &str) -> Vec<String> {
     names
 }
 
+fn strip_inline_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for c in s.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
 fn decode_basic_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(rest.get(..amp).unwrap_or(""));
+        let after = rest.get(amp + 1..).unwrap_or("");
+        if let Some(semi) = after.find(';') {
+            let ent = after.get(..semi).unwrap_or("");
+            if semi <= 12 {
+                let decoded = if let Some(hex) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
+                    u32::from_str_radix(hex, 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                        .map(|c| c.to_string())
+                } else if let Some(dec) = ent.strip_prefix('#') {
+                    dec.parse::<u32>()
+                        .ok()
+                        .and_then(char::from_u32)
+                        .map(|c| c.to_string())
+                } else {
+                    match ent {
+                        "amp" => Some("&".to_string()),
+                        "lt" => Some("<".to_string()),
+                        "gt" => Some(">".to_string()),
+                        "quot" | "ldquo" | "rdquo" => Some("\"".to_string()),
+                        "apos" | "lsquo" | "rsquo" => Some("'".to_string()),
+                        "mdash" | "ndash" => Some("-".to_string()),
+                        "nbsp" => Some(" ".to_string()),
+                        _ => None,
+                    }
+                };
+                if let Some(d) = decoded {
+                    out.push_str(&d);
+                    rest = after.get(semi + 1..).unwrap_or("");
+                    continue;
+                }
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn search_gutendex(query: &str, cancel: &AtomicBool) -> Result<Vec<CatalogBook>, String> {
@@ -479,7 +530,7 @@ mod tests {
         let sample = r#"
 <ol>
 <li typeof="schema:Book" about="/ebooks/edgar-allan-poe/short-fiction">
-  <p><a href="/ebooks/edgar-allan-poe/short-fiction" property="schema:url"><span property="schema:name">Short Fiction &amp; Tales</span></a></p>
+  <p><a href="/ebooks/edgar-allan-poe/short-fiction" property="schema:url"><span property="schema:name">Short <i>Fiction</i> &amp; Poe&#8217;s Tales</span></a></p>
   <p class="author" typeof="schema:Person" property="schema:author" resource="/ebooks/edgar-allan-poe"><a href="https://standardebooks.org/ebooks/edgar-allan-poe" property="schema:url"><span property="schema:name">Edgar Allan Poe</span></a></p>
 </li>
 </ol>"#;
@@ -493,7 +544,7 @@ mod tests {
                 b.epub_url.as_deref(),
             )),
             Some((
-                "Short Fiction & Tales",
+                "Short Fiction & Poe\u{2019}s Tales",
                 "Edgar Allan Poe",
                 "SE",
                 Some("https://standardebooks.org/ebooks/edgar-allan-poe/short-fiction/downloads/edgar-allan-poe_short-fiction.epub?source=download"),

@@ -39,11 +39,12 @@ pub fn paginate_book(
     let wrap_width = width.max(12);
     let page_height = height.max(3);
 
-    let mut all_lines: Vec<RenderedLine> = Vec::new();
-    let mut chapter_first_line: Vec<usize> = Vec::with_capacity(book.chapters.len());
+    let mut pages = Vec::new();
+    let mut chapter_start_pages = Vec::with_capacity(book.chapters.len());
 
     for (ch_idx, chapter) in book.chapters.iter().enumerate() {
-        chapter_first_line.push(all_lines.len());
+        chapter_start_pages.push(pages.len());
+        let mut ch_lines: Vec<RenderedLine> = Vec::new();
         for (p_idx, para) in chapter.paragraphs.iter().enumerate() {
             let prev_is_body = p_idx > 0
                 && chapter
@@ -53,10 +54,10 @@ pub fn paginate_book(
             let compact_indent = compact_paragraphs && para.kind == ParaKind::Body && prev_is_body;
 
             if para.kind == ParaKind::Heading
-                && !all_lines.is_empty()
-                && all_lines.last().is_some_and(|l| !l.text.is_empty())
+                && !ch_lines.is_empty()
+                && ch_lines.last().is_some_and(|l| !l.text.is_empty())
             {
-                all_lines.push(RenderedLine {
+                ch_lines.push(RenderedLine {
                     text: String::new(),
                     kind: ParaKind::Body,
                     chapter_idx: ch_idx,
@@ -66,7 +67,7 @@ pub fn paginate_book(
             }
 
             for (wrapped, char_offset) in wrap_styled_paragraph(para, wrap_width, compact_indent) {
-                all_lines.push(RenderedLine {
+                ch_lines.push(RenderedLine {
                     text: wrapped,
                     kind: para.kind,
                     chapter_idx: ch_idx,
@@ -77,7 +78,7 @@ pub fn paginate_book(
 
             let add_blank = !compact_paragraphs || para.kind == ParaKind::Heading;
             if add_blank {
-                all_lines.push(RenderedLine {
+                ch_lines.push(RenderedLine {
                     text: String::new(),
                     kind: ParaKind::Body,
                     chapter_idx: ch_idx,
@@ -86,41 +87,30 @@ pub fn paginate_book(
                 });
             }
         }
-    }
 
-    if all_lines.is_empty() {
-        all_lines.push(RenderedLine {
-            text: "(Empty book)".to_string(),
-            kind: ParaKind::Body,
-            chapter_idx: 0,
-            para_idx: 0,
-            char_offset: 0,
-        });
-    }
-
-    let mut pages = Vec::new();
-    let mut idx = 0;
-    while let Some(first) = all_lines.get(idx) {
-        if first.text.is_empty() {
-            idx += 1;
-            continue;
+        let mut idx = 0;
+        while let Some(first) = ch_lines.get(idx) {
+            if first.text.is_empty() {
+                idx += 1;
+                continue;
+            }
+            let end = (idx + page_height).min(ch_lines.len());
+            let slice = ch_lines.get(idx..end).unwrap_or_default();
+            let lines = slice
+                .iter()
+                .map(|l| PageLine {
+                    text: l.text.clone(),
+                    kind: l.kind,
+                })
+                .collect();
+            pages.push(Page {
+                lines,
+                start_chapter: first.chapter_idx,
+                start_para: first.para_idx,
+                start_char: first.char_offset,
+            });
+            idx = end;
         }
-        let end = (idx + page_height).min(all_lines.len());
-        let slice = all_lines.get(idx..end).unwrap_or_default();
-        let lines = slice
-            .iter()
-            .map(|l| PageLine {
-                text: l.text.clone(),
-                kind: l.kind,
-            })
-            .collect();
-        pages.push(Page {
-            lines,
-            start_chapter: first.chapter_idx,
-            start_para: first.para_idx,
-            start_char: first.char_offset,
-        });
-        idx = end;
     }
 
     if pages.is_empty() {
@@ -135,16 +125,12 @@ pub fn paginate_book(
         });
     }
 
-    let chapter_start_pages = chapter_first_line
-        .iter()
-        .enumerate()
-        .map(|(ch_idx, _)| {
-            pages
-                .iter()
-                .position(|p| p.start_chapter >= ch_idx)
-                .unwrap_or(pages.len().saturating_sub(1))
-        })
-        .collect();
+    let last_page = pages.len().saturating_sub(1);
+    for start_pg in &mut chapter_start_pages {
+        if *start_pg > last_page {
+            *start_pg = last_page;
+        }
+    }
 
     PaginatedBook {
         pages,
@@ -453,6 +439,7 @@ mod tests {
                         Paragraph::body("Two"),
                         Paragraph::body("Three"),
                         Paragraph::body("ThreeB"),
+                        Paragraph::body("ThreeC"),
                     ],
                 },
                 Chapter {
@@ -536,5 +523,27 @@ mod tests {
         let (hits, truncated) = paragraph_search_matches(&book, &pag.pages, "midnight while", 30);
         assert!(!truncated);
         assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn chapters_always_start_on_new_page() {
+        let book = Book {
+            title: "Short Chapters".to_string(),
+            path: PathBuf::from("short.epub"),
+            chapters: vec![
+                Chapter {
+                    title: "C1".to_string(),
+                    paragraphs: vec![Paragraph::body("One short line.")],
+                },
+                Chapter {
+                    title: "C2".to_string(),
+                    paragraphs: vec![Paragraph::body("Second chapter starts clean.")],
+                },
+            ],
+        };
+        let pag = paginate_book(&book, 40, 12, false);
+        assert_eq!(pag.pages.len(), 2);
+        assert_eq!(pag.chapter_start_pages, vec![0, 1]);
+        assert_eq!(pag.pages.get(1).map(|p| p.start_chapter), Some(1));
     }
 }

@@ -48,15 +48,16 @@ pub struct Book {
 
 impl Book {
     pub fn load(path: &Path) -> Result<Self, String> {
-        let ext = path
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let ext = canonical
             .extension()
             .and_then(|e| e.to_str())
             .map_or_default(str::to_ascii_lowercase);
 
         match ext.as_str() {
-            "epub" => load_epub(path),
-            "md" => load_markdown(path),
-            _ => load_text(path),
+            "epub" => load_epub(&canonical),
+            "md" => load_markdown(&canonical),
+            _ => load_text(&canonical),
         }
     }
 }
@@ -558,7 +559,19 @@ fn is_page_artifact(s: &str) -> bool {
 fn is_block_tag(tag: &str) -> bool {
     matches!(
         tag,
-        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "li" | "blockquote" | "pre"
+        "h1" | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "p"
+            | "li"
+            | "blockquote"
+            | "pre"
+            | "dt"
+            | "dd"
+            | "figcaption"
+            | "tr"
     )
 }
 
@@ -566,9 +579,26 @@ fn is_heading_tag(tag: &str) -> bool {
     matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
 }
 
+fn is_chapter_heading_tag(tag: &str) -> bool {
+    matches!(tag, "h1" | "h2" | "h3" | "h4")
+}
+
+fn is_container_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "div" | "section" | "article" | "aside" | "figure" | "header" | "footer" | "main"
+    )
+}
+
 fn has_descendant_block(node: roxmltree::Node) -> bool {
     node.descendants().skip(1).any(|child| {
         child.is_element() && is_block_tag(&child.tag_name().name().to_ascii_lowercase())
+    })
+}
+
+fn has_descendant_container(node: roxmltree::Node) -> bool {
+    node.descendants().skip(1).any(|child| {
+        child.is_element() && is_container_tag(&child.tag_name().name().to_ascii_lowercase())
     })
 }
 
@@ -604,9 +634,22 @@ impl<'a> ExtractState<'a> {
         }
     }
 
-    fn push_para(&mut self, para: Paragraph, is_heading: bool) {
+    fn maybe_start_descendant_anchor(&mut self, node: roxmltree::Node) {
+        for desc in node.descendants().skip(1) {
+            if desc.is_element() {
+                if let Some(id) = desc.attribute("id") {
+                    if self.anchor_map.contains_key(id) {
+                        self.maybe_start_anchor(desc);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn push_para(&mut self, para: Paragraph, is_chapter_heading: bool) {
         if let Some(sec) = self.sections.last_mut() {
-            if is_heading && sec.1.is_none() {
+            if is_chapter_heading && sec.1.is_none() {
                 sec.1 = Some(para.text.replace('\n', " "));
             }
             sec.2.push(para);
@@ -630,6 +673,33 @@ impl<'a> ExtractState<'a> {
         let now_quote = in_quote || tag == "blockquote";
         let now_list = in_list_item || tag == "li";
 
+        if tag == "tr" {
+            if has_descendant_block(node) {
+                for child in node.children() {
+                    self.walk(child, now_quote, now_list);
+                }
+                return;
+            }
+            self.maybe_start_descendant_anchor(node);
+            let cells: Vec<String> = node
+                .children()
+                .filter(|c| {
+                    c.is_element()
+                        && matches!(
+                            c.tag_name().name().to_ascii_lowercase().as_str(),
+                            "td" | "th"
+                        )
+                })
+                .map(|c| normalize_line(&collect_inline_text(c)))
+                .filter(|s| !s.is_empty())
+                .collect();
+            let joined = cells.join(" · ");
+            if !joined.is_empty() && !is_page_artifact(&joined) {
+                self.push_para(Paragraph::new(ParaKind::Body, joined), false);
+            }
+            return;
+        }
+
         if is_block_tag(&tag) {
             if has_descendant_block(node) {
                 for child in node.children() {
@@ -637,44 +707,47 @@ impl<'a> ExtractState<'a> {
                 }
                 return;
             }
+            self.maybe_start_descendant_anchor(node);
             let raw = collect_inline_text(node);
             let normalized = normalize_block_text(&raw);
             if !normalized.is_empty() && !is_page_artifact(&normalized) {
-                let kind = if is_heading_tag(&tag) {
+                let kind = if is_heading_tag(&tag) || tag == "dt" {
                     ParaKind::Heading
                 } else if normalized.contains('\n') {
                     ParaKind::Verse
                 } else if now_list {
                     ParaKind::ListItem
+                } else if now_quote || tag == "dd" || tag == "figcaption" {
+                    ParaKind::Quote
+                } else {
+                    ParaKind::Body
+                };
+                self.push_para(
+                    Paragraph::new(kind, normalized),
+                    is_chapter_heading_tag(&tag),
+                );
+            }
+            return;
+        }
+
+        // Handle leaf containers (div/section/article/etc. with no block or container children).
+        if is_container_tag(&tag)
+            && !has_descendant_block(node)
+            && !has_descendant_container(node)
+        {
+            self.maybe_start_descendant_anchor(node);
+            let raw = collect_inline_text(node);
+            let normalized = normalize_block_text(&raw);
+            if !normalized.is_empty() && !is_page_artifact(&normalized) {
+                let kind = if normalized.contains('\n') {
+                    ParaKind::Verse
                 } else if now_quote {
                     ParaKind::Quote
                 } else {
                     ParaKind::Body
                 };
-                self.push_para(Paragraph::new(kind, normalized), is_heading_tag(&tag));
-            }
-            return;
-        }
-
-        // Handle bare-text <div> (no block children) as a paragraph.
-        if tag == "div" && !has_descendant_block(node) {
-            let has_child_div = node
-                .children()
-                .any(|c| c.is_element() && c.tag_name().name().eq_ignore_ascii_case("div"));
-            if !has_child_div {
-                let raw = collect_inline_text(node);
-                let normalized = normalize_block_text(&raw);
-                if !normalized.is_empty() && !is_page_artifact(&normalized) {
-                    let kind = if normalized.contains('\n') {
-                        ParaKind::Verse
-                    } else if now_quote {
-                        ParaKind::Quote
-                    } else {
-                        ParaKind::Body
-                    };
-                    self.push_para(Paragraph::new(kind, normalized), false);
-                    return;
-                }
+                self.push_para(Paragraph::new(kind, normalized), false);
+                return;
             }
         }
 
@@ -684,11 +757,109 @@ impl<'a> ExtractState<'a> {
     }
 }
 
+/// Replace common named HTML entities (like `&nbsp;`, `&mdash;`) that standard XML parsers
+/// (`roxmltree`) reject, while preserving the 5 XML built-in entities (`amp/lt/gt/quot/apos`).
+fn preprocess_html_entities_for_xml(xml: &str) -> String {
+    if !xml.contains('&') {
+        return xml.to_string();
+    }
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(rest.get(..amp).unwrap_or(""));
+        let after = rest.get(amp + 1..).unwrap_or("");
+        if let Some(semi) = after.find(';') {
+            let entity = after.get(..semi).unwrap_or("");
+            if semi <= 12 && !matches!(entity, "amp" | "lt" | "gt" | "quot" | "apos") && !entity.starts_with('#') {
+                if let Some(decoded) = decode_html_named_entity(entity) {
+                    out.push_str(decoded);
+                    rest = after.get(semi + 1..).unwrap_or("");
+                    continue;
+                }
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_html_named_entity(entity: &str) -> Option<&'static str> {
+    let s = match entity {
+        "nbsp" | "ensp" | "emsp" | "thinsp" => " ",
+        "mdash" => "\u{2014}",
+        "ndash" => "\u{2013}",
+        "hellip" => "\u{2026}",
+        "lsquo" => "\u{2018}",
+        "rsquo" => "\u{2019}",
+        "ldquo" => "\u{201c}",
+        "rdquo" => "\u{201d}",
+        "laquo" => "\u{00ab}",
+        "raquo" => "\u{00bb}",
+        "bull" => "•",
+        "middot" => "·",
+        "copy" => "©",
+        "reg" => "®",
+        "trade" => "™",
+        "sect" => "§",
+        "para" => "¶",
+        "deg" => "°",
+        "times" => "×",
+        "divide" => "÷",
+        "plusmn" => "±",
+        "frac12" => "½",
+        "frac14" => "¼",
+        "frac34" => "¾",
+        "shy" => "",
+        "agrave" => "à",
+        "aacute" => "á",
+        "acirc" => "â",
+        "auml" => "ä",
+        "aelig" => "æ",
+        "ccedil" => "ç",
+        "egrave" => "è",
+        "eacute" => "é",
+        "ecirc" => "ê",
+        "euml" => "ë",
+        "igrave" => "ì",
+        "iacute" => "í",
+        "icirc" => "î",
+        "iuml" => "ï",
+        "ntilde" => "ñ",
+        "ograve" => "ò",
+        "oacute" => "ó",
+        "ocirc" => "ô",
+        "ouml" => "ö",
+        "oelig" => "œ",
+        "ugrave" => "ù",
+        "uacute" => "ú",
+        "ucirc" => "û",
+        "uuml" => "ü",
+        "szlig" => "ß",
+        "Agrave" => "À",
+        "Aacute" => "Á",
+        "Acirc" => "Â",
+        "Auml" => "Ä",
+        "AElig" => "Æ",
+        "Ccedil" => "Ç",
+        "Egrave" => "È",
+        "Eacute" => "É",
+        "Ecirc" => "Ê",
+        "Euml" => "Ë",
+        "Ouml" => "Ö",
+        "Uuml" => "Ü",
+        _ => return None,
+    };
+    Some(s)
+}
+
 fn extract_xhtml_sections(
     xhtml: &str,
     anchors: &[(String, String)],
 ) -> Vec<(Option<String>, Option<String>, Vec<Paragraph>)> {
-    if let Ok(doc) = roxmltree::Document::parse(xhtml) {
+    let preprocessed = preprocess_html_entities_for_xml(xhtml);
+    if let Ok(doc) = roxmltree::Document::parse(&preprocessed) {
         let body = doc
             .descendants()
             .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("body"))
@@ -740,7 +911,14 @@ fn is_pagebreak_node(node: roxmltree::Node) -> bool {
 fn collect_inline_text(node: roxmltree::Node) -> String {
     let mut out = String::new();
     for child in node.descendants() {
-        if child.ancestors().any(is_pagebreak_node) {
+        if child.ancestors().any(|a| {
+            is_pagebreak_node(a)
+                || (a.is_element()
+                    && matches!(
+                        a.tag_name().name().to_ascii_lowercase().as_str(),
+                        "style" | "script" | "rt"
+                    ))
+        }) {
             continue;
         }
         if child.is_text() {
@@ -974,6 +1152,42 @@ mod tests {
         assert_eq!(
             sections.get(1).and_then(|s| s.0.as_deref()),
             Some("Part Two")
+        );
+    }
+
+    #[test]
+    fn html_entities_tables_dl_figcaption_and_inline_anchor() {
+        let xhtml = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+            <p>Caf&eacute;&nbsp;&mdash; &ldquo;bonjour&rdquo;!</p>
+            <table><tr><th>Role</th><td>Hamlet</td></tr></table>
+            <dl><dt>Term</dt><dd>Meaning</dd></dl>
+            <figure><figcaption>Plate I</figcaption></figure>
+            <p><a id="p2"/>Second section start.</p>
+        </body></html>"#;
+        let anchors = vec![("p2".to_string(), "Inline Anchor".to_string())];
+        let sections = extract_xhtml_sections(xhtml, &anchors);
+        assert_eq!(sections.len(), 2);
+        let s0 = sections.first().map_or_default(|s| s.2.clone());
+        assert_eq!(
+            s0.first().map(|p| p.text.as_str()),
+            Some("Café - \"bonjour\"!")
+        );
+        assert_eq!(s0.get(1).map(|p| p.text.as_str()), Some("Role · Hamlet"));
+        assert_eq!(
+            s0.get(2),
+            Some(&Paragraph::new(ParaKind::Heading, "Term"))
+        );
+        assert_eq!(
+            s0.get(3),
+            Some(&Paragraph::new(ParaKind::Quote, "Meaning"))
+        );
+        assert_eq!(
+            s0.get(4),
+            Some(&Paragraph::new(ParaKind::Quote, "Plate I"))
+        );
+        assert_eq!(
+            sections.get(1).and_then(|s| s.0.as_deref()),
+            Some("Inline Anchor")
         );
     }
 

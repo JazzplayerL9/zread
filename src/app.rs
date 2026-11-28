@@ -6,7 +6,7 @@ use crate::layout::{
 };
 use crate::state::AppState;
 use crate::theme::{theme_index_by_name, Theme, THEMES};
-use crate::upload::UploadServer;
+use crate::upload::{UploadEvent, UploadServer};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,6 +14,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub type Anchor = (usize, usize, usize);
 pub const QUICK_MENU_COUNT: usize = 13;
 pub const HELP_LINE_COUNT: usize = 33;
 const ESC_SHORT_TIMEOUT_MS: u64 = 500;
@@ -64,7 +65,7 @@ pub struct App {
     pub paginated: Option<PaginatedBook>,
     pub current_page: usize,
     pub last_size: (u16, u16),
-    pub jump_history: Vec<usize>,
+    pub jump_history: Vec<(usize, usize, usize)>,
 
     // Reader quick menu state
     pub menu_selected: usize,
@@ -268,11 +269,22 @@ impl App {
         }
     }
 
+    fn current_page_range(&self) -> Option<(Anchor, Option<Anchor>)> {
+        let pag = self.paginated.as_ref()?;
+        let cur = pag.pages.get(self.current_page)?;
+        let start = (cur.start_chapter, cur.start_para, cur.start_char);
+        let end_excl = pag
+            .pages
+            .get(self.current_page + 1)
+            .map(|p| (p.start_chapter, p.start_para, p.start_char));
+        Some((start, end_excl))
+    }
+
     pub fn is_current_page_bookmarked(&self) -> bool {
-        let (Some(book), Some((ch, para, char_off))) = (&self.book, self.current_anchor()) else {
+        let (Some(book), Some((start, end_excl))) = (&self.book, self.current_page_range()) else {
             return false;
         };
-        self.state.has_bookmark_at(&book.path, ch, para, char_off)
+        self.state.has_bookmark_in_range(&book.path, start, end_excl)
     }
 
     pub fn chapter_pages_remaining(&self) -> usize {
@@ -325,8 +337,10 @@ impl App {
             self.library.sort_by_key(|a| a.name.to_lowercase());
         }
 
-        if self.lib_selected >= self.library.len() {
+        if self.library.is_empty() {
             self.lib_selected = 0;
+        } else if self.lib_selected >= self.library.len() {
+            self.lib_selected = self.library.len() - 1;
         }
     }
 
@@ -335,10 +349,11 @@ impl App {
             return;
         };
         for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
+            let raw_path = entry.path();
+            if raw_path.is_dir() {
                 continue;
             }
+            let path = std::fs::canonicalize(&raw_path).unwrap_or(raw_path);
             let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
             if file_name.starts_with('.') {
                 continue;
@@ -487,22 +502,23 @@ impl App {
             .map_or(1, |p| p.pages.len().max(1));
         let clamped = target_page.min(total.saturating_sub(1));
         if clamped != self.current_page {
-            if self.jump_history.len() >= 32 {
-                self.jump_history.remove(0);
+            if let Some(anchor) = self.current_anchor() {
+                if self.jump_history.len() >= 32 {
+                    self.jump_history.remove(0);
+                }
+                self.jump_history.push(anchor);
             }
-            self.jump_history.push(self.current_page);
             self.current_page = clamped;
         }
         self.save_current_progress();
     }
 
     fn jump_back(&mut self) {
-        if let Some(prev) = self.jump_history.pop() {
-            let total = self
-                .paginated
-                .as_ref()
-                .map_or(1, |p| p.pages.len().max(1));
-            self.current_page = prev.min(total.saturating_sub(1));
+        if let Some((ch, para, char_off)) = self.jump_history.pop() {
+            if let Some(pag) = &self.paginated {
+                self.current_page = find_page_for_position(&pag.pages, ch, para, char_off)
+                    .min(pag.pages.len().saturating_sub(1));
+            }
             self.save_current_progress();
             self.set_toast(format!("Back to p.{}", self.current_page + 1));
         } else {
@@ -584,19 +600,38 @@ impl App {
             }
         }
 
+        let mut upload_events = Vec::new();
         if let Some(srv) = &self.upload_server {
-            let mut got_event = false;
-            while let Ok(msg) = srv.events.try_recv() {
+            while let Ok(ev) = srv.events.try_recv() {
+                upload_events.push(ev);
+            }
+        }
+        if !upload_events.is_empty() {
+            for ev in upload_events {
+                let log_msg = match ev {
+                    UploadEvent::Uploaded(msg) => msg,
+                    UploadEvent::Deleted { name, path } => {
+                        let key = path.to_string_lossy().to_string();
+                        self.state.progress.remove(&key);
+                        self.state.bookmarks.remove(&key);
+                        if self.state.last_book.as_deref() == Some(key.as_str()) {
+                            self.state.last_book = None;
+                        }
+                        if self.book.as_ref().is_some_and(|b| b.path == path) {
+                            self.book = None;
+                            self.paginated = None;
+                        }
+                        self.save_state();
+                        format!("Deleted {name}")
+                    }
+                };
                 if self.upload_log.len() >= 12 {
                     self.upload_log.remove(0);
                 }
-                self.upload_log.push(msg);
-                got_event = true;
+                self.upload_log.push(log_msg);
             }
-            if got_event {
-                self.refresh_library();
-                redraw = true;
-            }
+            self.refresh_library();
+            redraw = true;
         }
 
         if let Some(rx) = &self.cat_search_rx {
@@ -1112,6 +1147,9 @@ impl App {
 
     fn handle_goto_key(&mut self, key: KeyEvent) {
         match key.code {
+            KeyCode::Char('q' | 'z') | KeyCode::Left => {
+                self.mode = ScreenMode::Reader;
+            }
             KeyCode::Enter => {
                 self.apply_goto();
                 self.mode = ScreenMode::Reader;
@@ -1165,11 +1203,12 @@ impl App {
     }
 
     fn toggle_current_bookmark(&mut self) {
-        let (Some(book), Some(pag), Some((ch, para, char_off))) =
-            (&self.book, &self.paginated, self.current_anchor())
+        let (Some(book), Some(pag), Some((start, end_excl))) =
+            (&self.book, &self.paginated, self.current_page_range())
         else {
             return;
         };
+        let ch = start.0;
         let snippet = pag
             .pages
             .get(self.current_page)
@@ -1181,7 +1220,7 @@ impl App {
         let label = format!("Ch {} · {}", ch + 1, snippet);
         let added = self
             .state
-            .toggle_bookmark(&book.path, ch, para, char_off, label);
+            .toggle_bookmark_in_range(&book.path, start, end_excl, label);
         self.save_state();
         self.set_toast(if added {
             "Bookmarked!"

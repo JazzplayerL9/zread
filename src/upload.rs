@@ -2,18 +2,25 @@ use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
+const MAX_CONCURRENT_CONNS: usize = 8;
+
+#[derive(Debug, Clone)]
+pub enum UploadEvent {
+    Uploaded(String),
+    Deleted { name: String, path: PathBuf },
+}
 
 pub struct UploadServer {
     pub url: String,
     stop: Arc<AtomicBool>,
-    pub events: Receiver<String>,
+    pub events: Receiver<UploadEvent>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -35,16 +42,28 @@ impl UploadServer {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let active = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = mpsc::channel();
 
         let handle = std::thread::spawn(move || {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
-                        handle_connection(stream, &library_dir, &tx);
+                        if active.load(Ordering::Relaxed) >= MAX_CONCURRENT_CONNS {
+                            drop(stream);
+                            continue;
+                        }
+                        let dir = library_dir.clone();
+                        let tx_conn = tx.clone();
+                        let active_conn = Arc::clone(&active);
+                        active_conn.fetch_add(1, Ordering::Relaxed);
+                        std::thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+                            handle_connection(stream, &dir, &tx_conn);
+                            active_conn.fetch_sub(1, Ordering::Relaxed);
+                        });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(50));
@@ -85,25 +104,60 @@ fn detect_lan_ip() -> Option<String> {
     Some(addr.ip().to_string())
 }
 
-fn handle_connection(mut stream: TcpStream, library_dir: &Path, tx: &Sender<String>) {
-    let Some((method, target, content_len, body_prefix)) = read_http_head(&mut stream) else {
+struct HttpHead {
+    method: String,
+    target: String,
+    content_len: usize,
+    expect_continue: bool,
+    body_prefix: Vec<u8>,
+}
+
+fn handle_connection(mut stream: TcpStream, library_dir: &Path, tx: &Sender<UploadEvent>) {
+    let Some(head) = read_http_head(&mut stream) else {
         return;
     };
 
-    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+    if head.expect_continue {
+        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = stream.flush();
+    }
 
-    match (method.as_str(), path) {
+    let (path, query) = head
+        .target
+        .split_once('?')
+        .unwrap_or((head.target.as_str(), ""));
+
+    match (head.method.as_str(), path) {
         ("GET", "/" | "/index.html") => {
             let html = render_portal_html(library_dir);
-            send_response(&mut stream, "200 OK", "text/html; charset=utf-8", html.as_bytes());
+            send_response(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                html.as_bytes(),
+            );
         }
         ("POST", "/upload") => {
-            if content_len == 0 || content_len > MAX_UPLOAD_BYTES {
-                send_response(&mut stream, "413 Payload Too Large", "text/plain", b"Invalid size");
+            if head.content_len == 0 {
+                send_response(&mut stream, "400 Bad Request", "text/plain", b"Empty upload");
+                return;
+            }
+            if head.content_len > MAX_UPLOAD_BYTES {
+                send_response(
+                    &mut stream,
+                    "413 Payload Too Large",
+                    "text/plain",
+                    b"File exceeds 64 MiB limit",
+                );
                 return;
             }
             let Some(raw_name) = query_param(query, "file") else {
-                send_response(&mut stream, "400 Bad Request", "text/plain", b"Missing file param");
+                send_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/plain",
+                    b"Missing file param",
+                );
                 return;
             };
             let overwrite = query_param(query, "overwrite").as_deref() == Some("1");
@@ -119,10 +173,16 @@ fn handle_connection(mut stream: TcpStream, library_dir: &Path, tx: &Sender<Stri
 
             let dest = library_dir.join(&safe_name);
             if dest.exists() && !overwrite {
-                send_response(&mut stream, "409 Conflict", "text/plain", b"File already exists");
+                send_response(
+                    &mut stream,
+                    "409 Conflict",
+                    "text/plain",
+                    b"File already exists",
+                );
                 return;
             }
 
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
             let part = library_dir.join(format!(".{safe_name}.part"));
             let Ok(mut file) = std::fs::File::create(&part) else {
                 send_response(
@@ -134,9 +194,9 @@ fn handle_connection(mut stream: TcpStream, library_dir: &Path, tx: &Sender<Stri
                 return;
             };
 
-            let mut written = body_prefix.len().min(content_len);
+            let mut written = head.body_prefix.len().min(head.content_len);
             if file
-                .write_all(body_prefix.get(..written).unwrap_or_default())
+                .write_all(head.body_prefix.get(..written).unwrap_or_default())
                 .is_err()
             {
                 let _ = std::fs::remove_file(&part);
@@ -144,8 +204,8 @@ fn handle_connection(mut stream: TcpStream, library_dir: &Path, tx: &Sender<Stri
             }
 
             let mut buf = [0u8; 8192];
-            while written < content_len {
-                let want = (content_len - written).min(buf.len());
+            while written < head.content_len {
+                let want = (head.content_len - written).min(buf.len());
                 let slice = buf.get_mut(..want).unwrap_or(&mut []);
                 match stream.read(slice) {
                     Ok(0) | Err(_) => {
@@ -175,7 +235,9 @@ fn handle_connection(mut stream: TcpStream, library_dir: &Path, tx: &Sender<Stri
             }
 
             let kb = (written / 1024).max(1);
-            let _ = tx.send(format!("Uploaded {safe_name} ({kb} KB)"));
+            let _ = tx.send(UploadEvent::Uploaded(format!(
+                "Uploaded {safe_name} ({kb} KB)"
+            )));
             send_response(&mut stream, "200 OK", "text/plain", b"Uploaded");
         }
         ("POST", "/delete") => {
@@ -183,21 +245,25 @@ fn handle_connection(mut stream: TcpStream, library_dir: &Path, tx: &Sender<Stri
                 send_response(&mut stream, "400 Bad Request", "text/plain", b"Missing file");
                 return;
             };
-            let Some(safe_name) = sanitize_upload_filename(&raw_name) else {
+            let Some(valid_name) = validate_existing_filename(&raw_name) else {
                 send_response(&mut stream, "400 Bad Request", "text/plain", b"Invalid name");
                 return;
             };
             if matches!(
-                safe_name.as_str(),
+                valid_name.as_str(),
                 "Welcome.md" | "Cardputer_Zero_Field_Guide.epub"
             ) {
                 send_response(&mut stream, "403 Forbidden", "text/plain", b"Protected file");
                 return;
             }
-            let target_file = library_dir.join(&safe_name);
+            let target_file = library_dir.join(&valid_name);
+            let canonical = std::fs::canonicalize(&target_file).unwrap_or_else(|_| target_file.clone());
             match std::fs::remove_file(&target_file) {
                 Ok(()) => {
-                    let _ = tx.send(format!("Deleted {safe_name}"));
+                    let _ = tx.send(UploadEvent::Deleted {
+                        name: valid_name,
+                        path: canonical,
+                    });
                     send_response(&mut stream, "200 OK", "text/plain", b"Deleted");
                 }
                 Err(_) => {
@@ -211,7 +277,7 @@ fn handle_connection(mut stream: TcpStream, library_dir: &Path, tx: &Sender<Stri
     }
 }
 
-fn read_http_head(stream: &mut TcpStream) -> Option<(String, String, usize, Vec<u8>)> {
+fn read_http_head(stream: &mut TcpStream) -> Option<HttpHead> {
     let mut data = Vec::with_capacity(2048);
     let mut buf = [0u8; 1024];
     let header_end;
@@ -238,16 +304,27 @@ fn read_http_head(stream: &mut TcpStream) -> Option<(String, String, usize, Vec<
     let target = parts.next()?.to_string();
 
     let mut content_len = 0usize;
+    let mut expect_continue = false;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
                 content_len = v.trim().parse().unwrap_or(0);
+            } else if k.trim().eq_ignore_ascii_case("expect")
+                && v.to_ascii_lowercase().contains("100-continue")
+            {
+                expect_continue = true;
             }
         }
     }
 
     let body_prefix = data.get(header_end + 4..).unwrap_or_default().to_vec();
-    Some((method, target, content_len, body_prefix))
+    Some(HttpHead {
+        method,
+        target,
+        content_len,
+        expect_continue,
+        body_prefix,
+    })
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -302,25 +379,35 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-pub fn sanitize_upload_filename(raw: &str) -> Option<String> {
-    let trimmed_raw = raw.trim();
-    if trimmed_raw.is_empty()
-        || trimmed_raw.starts_with('.')
-        || trimmed_raw.contains("..")
-        || trimmed_raw.contains('/')
-        || trimmed_raw.contains('\\')
+/// Strict validation for an existing filename in `library_dir` (preserves apostrophes/parens).
+pub fn validate_existing_filename(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('.')
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
     {
         return None;
     }
-    let base = trimmed_raw;
-    let ext = Path::new(base)
+    let ext = Path::new(trimmed)
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)?;
     if !matches!(ext.as_str(), "epub" | "md" | "txt") {
         return None;
     }
-    let stem = Path::new(base).file_stem()?.to_str()?;
+    Some(trimmed.to_string())
+}
+
+pub fn sanitize_upload_filename(raw: &str) -> Option<String> {
+    let base = validate_existing_filename(raw)?;
+    let ext = Path::new(&base)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)?;
+    let stem = Path::new(&base).file_stem()?.to_str()?;
     let clean_stem: String = stem
         .chars()
         .take(80)
@@ -344,6 +431,7 @@ fn html_escape(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 fn render_portal_html(library_dir: &Path) -> String {
@@ -361,6 +449,9 @@ fn render_portal_html(library_dir: &Path) -> String {
                 .map_or_default(str::to_ascii_lowercase);
             if matches!(ext.as_str(), "epub" | "md" | "txt") {
                 if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if name.starts_with('.') {
+                        continue;
+                    }
                     let size = entry.metadata().map_or(0, |m| m.len());
                     files.push((name.to_string(), size));
                 }
@@ -379,7 +470,7 @@ fn render_portal_html(library_dir: &Path) -> String {
         let btn = if protected {
             "<span class='tag'>built-in</span>".to_string()
         } else {
-            format!("<button class='del' onclick=\"delFile('{esc}')\">Delete</button>")
+            format!("<button class='del' data-file=\"{esc}\" onclick=\"delFile(this.dataset.file)\">Delete</button>")
         };
         let _ = write!(
             rows,
@@ -425,9 +516,15 @@ mod tests {
             sanitize_upload_filename("Poe - Raven.epub").as_deref(),
             Some("Poe - Raven.epub")
         );
+        assert_eq!(
+            validate_existing_filename("Alice's Adventures (1).epub").as_deref(),
+            Some("Alice's Adventures (1).epub")
+        );
         assert_eq!(sanitize_upload_filename("../evil.epub"), None);
+        assert_eq!(validate_existing_filename("../evil.epub"), None);
         assert_eq!(sanitize_upload_filename(".hidden.epub"), None);
         assert_eq!(sanitize_upload_filename("script.sh"), None);
+        assert_eq!(html_escape("O'Brien \"<x>\""), "O&#39;Brien &quot;&lt;x&gt;&quot;");
         assert_eq!(
             query_param("overwrite=1&file=The%20Raven.epub", "file").as_deref(),
             Some("The Raven.epub")

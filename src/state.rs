@@ -110,41 +110,41 @@ impl AppState {
         self.bookmarks.get(&key).map_or(&[], Vec::as_slice)
     }
 
-    pub fn has_bookmark_at(
+    pub fn has_bookmark_in_range(
         &self,
         book_path: &Path,
-        chapter: usize,
-        para: usize,
-        char_offset: usize,
+        start: (usize, usize, usize),
+        end_exclusive: Option<(usize, usize, usize)>,
     ) -> bool {
         self.get_bookmarks(book_path).iter().any(|b| {
-            b.chapter == chapter && b.para == para && b.char_offset == char_offset
+            let pos = (b.chapter, b.para, b.char_offset);
+            pos >= start && end_exclusive.is_none_or(|end| pos < end)
         })
     }
 
-    /// Adds bookmark if absent at `(chapter, para, char_offset)`, or removes it if already present.
+    /// Adds a bookmark at `start` if none falls within `[start, end_exclusive)`,
+    /// or removes the first bookmark within `[start, end_exclusive)`.
     /// Returns `true` if added, `false` if removed.
-    pub fn toggle_bookmark(
+    pub fn toggle_bookmark_in_range(
         &mut self,
         book_path: &Path,
-        chapter: usize,
-        para: usize,
-        char_offset: usize,
+        start: (usize, usize, usize),
+        end_exclusive: Option<(usize, usize, usize)>,
         label: String,
     ) -> bool {
         let key = book_path.to_string_lossy().to_string();
         let list = self.bookmarks.entry(key).or_default();
-        if let Some(pos) = list
-            .iter()
-            .position(|b| b.chapter == chapter && b.para == para && b.char_offset == char_offset)
-        {
+        if let Some(pos) = list.iter().position(|b| {
+            let bp = (b.chapter, b.para, b.char_offset);
+            bp >= start && end_exclusive.is_none_or(|end| bp < end)
+        }) {
             list.remove(pos);
             false
         } else {
             list.push(Bookmark {
-                chapter,
-                para,
-                char_offset,
+                chapter: start.0,
+                para: start.1,
+                char_offset: start.2,
                 label,
             });
             true
@@ -184,14 +184,14 @@ mod tests {
             (1, 5, 0, 0)
         );
 
-        assert!(state.toggle_bookmark(&path, 1, 3, 20, "Ch 2".to_string()));
-        assert!(state.has_bookmark_at(&path, 1, 3, 20));
-        // Second toggle at same position removes it
-        assert!(!state.toggle_bookmark(&path, 1, 3, 20, "Dup".to_string()));
-        assert!(!state.has_bookmark_at(&path, 1, 3, 20));
+        assert!(state.toggle_bookmark_in_range(&path, (1, 3, 20), Some((1, 3, 60)), "Ch 2".to_string()));
+        assert!(state.has_bookmark_in_range(&path, (1, 3, 15), Some((1, 3, 50))));
+        // Second toggle within page range removes it even if page start shifted slightly
+        assert!(!state.toggle_bookmark_in_range(&path, (1, 3, 15), Some((1, 3, 50)), "Dup".to_string()));
+        assert!(!state.has_bookmark_in_range(&path, (1, 3, 15), Some((1, 3, 50))));
 
-        assert!(state.toggle_bookmark(&path, 1, 3, 0, "Start".to_string()));
-        assert!(state.toggle_bookmark(&path, 1, 3, 50, "Mid".to_string()));
+        assert!(state.toggle_bookmark_in_range(&path, (1, 3, 0), Some((1, 3, 40)), "Start".to_string()));
+        assert!(state.toggle_bookmark_in_range(&path, (1, 3, 50), Some((1, 3, 90)), "Mid".to_string()));
         assert_eq!(state.get_bookmarks(&path).len(), 2);
 
         state.remove_bookmark(&path, 2); // exact len boundary
