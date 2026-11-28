@@ -1,11 +1,12 @@
 mod app;
 mod book;
-mod config;
 mod catalog;
+mod config;
 mod layout;
 mod state;
 mod theme;
 mod ui;
+mod upload;
 
 use app::{App, ScreenMode};
 use crossterm::event::{self, Event};
@@ -53,7 +54,11 @@ fn main() -> io::Result<()> {
 
         let poll_timeout = if app.mode == ScreenMode::Rsvp && app.rsvp_playing {
             Duration::from_millis(16)
-        } else if app.esc_hold_start.is_some() || app.gut_busy {
+        } else if app.esc_hold_start.is_some()
+            || app.cat_busy
+            || app.mode == ScreenMode::Upload
+            || app.status_msg_at.is_some()
+        {
             Duration::from_millis(100)
         } else {
             Duration::from_millis(250)
@@ -78,6 +83,7 @@ fn main() -> io::Result<()> {
         }
     }
 
+    app.stop_upload_server();
     restore_terminal();
     Ok(())
 }

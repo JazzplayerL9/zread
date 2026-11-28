@@ -6,18 +6,19 @@ A lightweight, distraction-free TUI e-reader written in Rust (`ratatui` + `cross
 
 * **Formats:** EPUB (EPUB 2 `toc.ncx` & EPUB 3 `nav.xhtml`), Markdown (`.md`), and plain text (`.txt`).
 * **Small-Screen Ergonomics:**
-  * Hyphen-aware word wrapping and smart punctuation normalization (curly quotes, em-dashes, ellipses, non-breaking spaces) inspired by `pala-one-rs`.
-  * OCR EPUB cleanup (strips `pagenum` / `pagebreak` spans and boilerplate) and automatic sectioning for TOC-less scanned EPUBs.
-  * Configurable margins (`M`), compact paragraph spacing (`P`), and 4 low-glare color themes (`Warm Dark`, `Amber`, `Paper`, `Terminal`).
-* **Cardputer Keypad First:** Diamond navigation (`f` Up, `x` Down, `z` Left, `c` Right) plus standard arrow keys and `Space`.
+  * Styled paragraphs (bold/accent headings, indented italic quotes, preserved `<br/>` verse line breaks) plus hyphen-aware wrapping and smart punctuation normalization inspired by `pala-one-rs`.
+  * OCR EPUB cleanup (strips `pagenum` / `pagebreak` spans, soft hyphens, and boilerplate), EPUB TOC `#fragment` chapter splitting, and automatic sectioning for TOC-less scanned EPUBs.
+  * Configurable margins (`M`), compact paragraph spacing (`P`), zen mode (`H`), and 4 low-glare color themes (`Warm Dark`, `Amber`, `Paper`, `Terminal`)—all persisted to `config.json`.
+* **Cardputer Keypad First:** Diamond navigation (`f` Up, `x` Down, `z` Left/Back, `c` Right/Select), one-handed **Reader Quick Menu (`Enter`)**, plus standard arrow keys and `Space`.
 * **Built-in Tools:**
-  * **Table of Contents (`t`)** with page numbers and `[` / `]` chapter jumps.
-  * **Bookmarks (`m` / `b`)** persisted per book.
+  * **Table of Contents (`t`)** with page numbers, `[` / `]` chapter jumps, **Go-to Page / % (`:`)**, and **Jump-Back History (`Backspace`)**.
+  * **Bookmarks (`m` toggle / `b` manage)** with exact sub-paragraph resume and `★` indicator in the top bar.
   * **Quick Notes (`N`)** appended as Markdown to `~/Books/Notes/<Book>.md`.
-  * **Full-Text Search (`/`)** across the current book.
-  * **RSVP Speed-Reading (`r`)** with ORP focus highlighting and adjustable WPM (`80`–`800`).
-  * **Online Book Search (`g` in Library):** Search and download free public-domain EPUBs from **Standard Ebooks** (`[SE]`), **Project Gutenberg** (`[PG]` via Gutendex), and **Internet Archive** (`[IA]`).
-* **Auto-Resume & Safe Exit:** Resumes your last book and paragraph on launch; short-pressing `Esc` backs out of any menu, while holding `Esc` for 3 seconds saves and quits.
+  * **Full-Text Search (`/`)** across full paragraphs (including phrases wrapping across lines) with diamond-key result browsing.
+  * **RSVP Speed-Reading (`r`)** with pinned-column ORP focus highlighting, punctuation pauses, and adjustable WPM (`80`–`800`).
+  * **Online Catalog (`g` in Library):** Parallel search and cancellable EPUB download from **Standard Ebooks** (`[SE]`) and **Project Gutenberg** (`[PG]`), with **Internet Archive** (`[IA]`) fallback.
+  * **Wi-Fi Upload Portal (`u` in Library):** Built-in zero-dependency HTTP server (`http://<ip>:8080`) for drag-and-drop `.epub`/`.md`/`.txt` uploads and book management from any browser.
+* **Auto-Resume & Safe Exit:** Resumes your last book and exact sub-paragraph page on launch; `z` or short-pressing `Esc` backs out of menus, while `Q`, `Ctrl-C`, or holding `Esc` for 3 seconds saves and quits.
 
 ---
 
@@ -28,10 +29,13 @@ A lightweight, distraction-free TUI e-reader written in Rust (`ratatui` + `cross
 | :--- | :--- |
 | `c` / `x` / `Space` / `→` / `↓` | Next page |
 | `z` / `f` / `←` / `↑` | Previous page |
+| `Enter` / `o` | Reader Quick Menu |
+| `Backspace` | Jump back (history) |
+| `:` | Go to page or `%` |
 | `t` | Table of Contents |
 | `[` / `]` | Previous / Next chapter |
 | `g` / `G` | First / Last page |
-| `m` / `b` | Add bookmark / Manage bookmarks |
+| `m` / `b` | Toggle bookmark / Manage bookmarks |
 | `N` | Add quick note (`~/Books/Notes/<Book>.md`) |
 | `/` | Search in book |
 | `r` | Toggle RSVP speed-reading |
@@ -42,17 +46,20 @@ A lightweight, distraction-free TUI e-reader written in Rust (`ratatui` + `cross
 | `4`–`8` | Quick keys: `4` TOC, `5` Mark, `6` Search, `7` RSVP, `8` Help |
 | `l` / `Esc` | Open Library |
 | `?` | Scrollable command help |
-| Hold `Esc` (3s) | Save progress & quit |
+| `Q` / Hold `Esc` (3s) | Save progress & quit |
 
-### Library & Online Search
+### Library & Online Catalog
 | Key | Action |
 | :--- | :--- |
 | `f` / `x` / `↑` / `↓` | Move selection |
 | `c` / `Enter` / `Space` | Open / Download selected book |
-| `g` | Search online books (`SE` / `PG` / `IA`) |
+| `g` | Search online catalog (`SE` / `PG`) |
+| `u` | Start Wi-Fi web upload portal (`http://<ip>:8080`) |
+| `s` | Toggle sort (`Recent` / `A-Z`) |
 | `d` / `Backspace` | Delete book (with confirmation; built-in guides protected) |
 | `R` | Refresh library |
 | `v` | Cycle color theme |
+| `?` | Commands help |
 
 ---
 
@@ -66,6 +73,8 @@ A lightweight, distraction-free TUI e-reader written in Rust (`ratatui` + `cross
     "theme": "Warm Dark",
     "margin": 1,
     "compact_paragraphs": false,
+    "zen_mode": false,
+    "sort_by_recent": true,
     "wpm": 260,
     "resume_last_book": true,
     "esc_quit_hold_ms": 3000
@@ -87,7 +96,7 @@ cargo build --release --target aarch64-unknown-linux-musl
 
 ### Deploy binary & launcher entry
 
-1. Install the `.deb` package (`sudo apt install ./zread_0.2.0-1_arm64.deb`), or copy the static binary to `/usr/bin/zread`.
+1. Install the `.deb` package (`sudo apt install ./zread_0.3.0-1_arm64.deb`), or copy the static binary to `/usr/bin/zread`.
 2. Install the launcher icon and `.desktop` entry:
    ```bash
    sudo install -m 644 zread_icon.png /usr/share/APPLaunch/share/images/zread.png

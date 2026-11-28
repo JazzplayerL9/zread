@@ -1,6 +1,9 @@
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub struct CatalogBook {
@@ -59,17 +62,76 @@ struct IaFile {
     private: Option<String>,
 }
 
-pub fn search_catalog(query: &str) -> Result<Vec<CatalogBook>, String> {
+fn run_curl_cancellable(args: &[&str], cancel: &AtomicBool) -> Result<Vec<u8>, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".to_string());
+    }
+    let mut child = Command::new("curl")
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to run curl: {e}"))?;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Cancelled".to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => return Err(format!("curl error: {e}")),
+        }
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("Failed reading curl output: {e}"))?;
+
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        let msg = err.trim();
+        return Err(if msg.is_empty() {
+            "Network request failed".to_string()
+        } else {
+            msg.to_string()
+        });
+    }
+
+    Ok(output.stdout)
+}
+
+pub fn search_catalog(query: &str, cancel: &Arc<AtomicBool>) -> Result<Vec<CatalogBook>, String> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
 
+    // Query Standard Ebooks and Gutendex in parallel so a down source doesn't stall sequentially.
+    let (se_res, pg_res) = std::thread::scope(|s| {
+        let se_handle = s.spawn(|| search_standard_ebooks(trimmed, cancel));
+        let pg_handle = s.spawn(|| search_gutendex(trimmed, cancel));
+        (
+            se_handle
+                .join()
+                .unwrap_or_else(|_| Err("SE search panicked".to_string())),
+            pg_handle
+                .join()
+                .unwrap_or_else(|_| Err("PG search panicked".to_string())),
+        )
+    });
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".to_string());
+    }
+
     let mut combined = Vec::new();
-    if let Ok(se_books) = search_standard_ebooks(trimmed) {
+    if let Ok(se_books) = se_res {
         combined.extend(se_books);
     }
-    if let Ok(pg_books) = search_gutendex(trimmed) {
+    if let Ok(pg_books) = pg_res {
         combined.extend(pg_books);
     }
     if !combined.is_empty() {
@@ -77,22 +139,27 @@ pub fn search_catalog(query: &str) -> Result<Vec<CatalogBook>, String> {
         return Ok(combined);
     }
 
-    search_archive_org(trimmed)
+    search_archive_org(trimmed, cancel)
 }
 
-fn search_standard_ebooks(query: &str) -> Result<Vec<CatalogBook>, String> {
+fn search_standard_ebooks(query: &str, cancel: &AtomicBool) -> Result<Vec<CatalogBook>, String> {
     let encoded = url_encode(query);
     let url = format!("https://standardebooks.org/ebooks?query={encoded}");
-    let output = Command::new("curl")
-        .args(["-fsSL", "--max-time", "8", "-A", "zread/0.2", &url])
-        .output()
-        .map_err(|e| format!("Failed to run curl: {e}"))?;
+    let stdout = run_curl_cancellable(
+        &[
+            "-fsSL",
+            "--connect-timeout",
+            "3",
+            "--max-time",
+            "7",
+            "-A",
+            "zread/0.3",
+            &url,
+        ],
+        cancel,
+    )?;
 
-    if !output.status.success() {
-        return Err("Standard Ebooks unavailable".to_string());
-    }
-
-    let html = String::from_utf8_lossy(&output.stdout);
+    let html = String::from_utf8_lossy(&stdout);
     Ok(parse_standard_ebooks_html(&html))
 }
 
@@ -161,20 +228,25 @@ fn decode_basic_entities(s: &str) -> String {
         .replace("&apos;", "'")
 }
 
-fn search_gutendex(query: &str) -> Result<Vec<CatalogBook>, String> {
+fn search_gutendex(query: &str, cancel: &AtomicBool) -> Result<Vec<CatalogBook>, String> {
     let encoded = url_encode(query);
     let url = format!("https://gutendex.com/books?search={encoded}");
-    let output = Command::new("curl")
-        .args(["-fsSL", "--max-time", "4", &url])
-        .output()
-        .map_err(|e| format!("Failed to run curl: {e}"))?;
-
-    if !output.status.success() {
-        return Err("Gutendex unavailable".to_string());
-    }
+    let stdout = run_curl_cancellable(
+        &[
+            "-fsSL",
+            "--connect-timeout",
+            "2",
+            "--max-time",
+            "4",
+            "-A",
+            "zread/0.3",
+            &url,
+        ],
+        cancel,
+    )?;
 
     let parsed: GutendexResponse =
-        serde_json::from_slice(&output.stdout).map_err(|e| format!("Bad JSON: {e}"))?;
+        serde_json::from_slice(&stdout).map_err(|e| format!("Bad JSON: {e}"))?;
 
     let books = parsed
         .results
@@ -183,7 +255,8 @@ fn search_gutendex(query: &str) -> Result<Vec<CatalogBook>, String> {
         .map(|item| {
             let author = item
                 .authors
-                .first().map_or_else(|| "Unknown".to_string(), |a| a.name.clone());
+                .first()
+                .map_or_else(|| "Unknown".to_string(), |a| a.name.clone());
             let epub_url = item
                 .formats
                 .get("application/epub+zip")
@@ -216,25 +289,20 @@ fn search_gutendex(query: &str) -> Result<Vec<CatalogBook>, String> {
     Ok(books)
 }
 
-fn search_archive_org(query: &str) -> Result<Vec<CatalogBook>, String> {
+fn search_archive_org(query: &str, cancel: &AtomicBool) -> Result<Vec<CatalogBook>, String> {
     let encoded = url_encode(&format!(
         "title:({query}) AND format:(EPUB) AND mediatype:(texts) AND NOT access-restricted-item:true"
     ));
     let url = format!(
         "https://archive.org/advancedsearch.php?q={encoded}&fl[]=identifier,title,creator&sort[]=downloads+desc&rows=20&output=json"
     );
-    let output = Command::new("curl")
-        .args(["-fsSL", "--max-time", "10", &url])
-        .output()
-        .map_err(|e| format!("Failed to run curl: {e}"))?;
-
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("Search failed: {}", err.trim()));
-    }
+    let stdout = run_curl_cancellable(
+        &["-fsSL", "--connect-timeout", "3", "--max-time", "10", &url],
+        cancel,
+    )?;
 
     let parsed: IaResponse =
-        serde_json::from_slice(&output.stdout).map_err(|e| format!("Bad JSON: {e}"))?;
+        serde_json::from_slice(&stdout).map_err(|e| format!("Bad JSON: {e}"))?;
 
     let books = parsed
         .response
@@ -274,13 +342,17 @@ fn search_archive_org(query: &str) -> Result<Vec<CatalogBook>, String> {
     Ok(books)
 }
 
-pub fn download_book(book: &CatalogBook, library_dir: &Path) -> Result<PathBuf, String> {
+pub fn download_book(
+    book: &CatalogBook,
+    library_dir: &Path,
+    cancel: &Arc<AtomicBool>,
+) -> Result<PathBuf, String> {
     let (url, ext) = if let Some(u) = &book.epub_url {
         (u.clone(), "epub")
     } else if let Some(u) = &book.txt_url {
         (u.clone(), "txt")
     } else if let Some(ident) = &book.ia_identifier {
-        (resolve_ia_epub_url(ident)?, "epub")
+        (resolve_ia_epub_url(ident, cancel)?, "epub")
     } else {
         return Err("No EPUB or TXT format available".to_string());
     };
@@ -288,36 +360,55 @@ pub fn download_book(book: &CatalogBook, library_dir: &Path) -> Result<PathBuf, 
     let _ = std::fs::create_dir_all(library_dir);
     let safe_name = sanitize_filename(&book.title);
     let dest = library_dir.join(format!("{safe_name}_{}.{ext}", sanitize_filename(&book.id)));
+    let part = library_dir.join(format!(
+        ".{safe_name}_{}.{ext}.part",
+        sanitize_filename(&book.id)
+    ));
+    let part_str = part.to_string_lossy().to_string();
 
-    let output = Command::new("curl")
-        .args(["-fsSL", "--max-time", "45", "-A", "zread/0.2", "-o"])
-        .arg(&dest)
-        .arg(&url)
-        .output()
-        .map_err(|e| format!("Failed to run curl: {e}"))?;
+    let res = run_curl_cancellable(
+        &[
+            "-fsSL",
+            "--connect-timeout",
+            "5",
+            "--max-time",
+            "45",
+            "-A",
+            "zread/0.3",
+            "-o",
+            &part_str,
+            &url,
+        ],
+        cancel,
+    );
 
-    if !output.status.success() {
-        let _ = std::fs::remove_file(&dest);
-        let err = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("Download failed: {}", err.trim()));
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("Download failed: {e}"));
     }
+
+    if cancel.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(&part);
+        return Err("Cancelled".to_string());
+    }
+
+    std::fs::rename(&part, &dest).map_err(|e| {
+        let _ = std::fs::remove_file(&part);
+        format!("Failed saving book: {e}")
+    })?;
 
     Ok(dest)
 }
 
-fn resolve_ia_epub_url(identifier: &str) -> Result<String, String> {
+fn resolve_ia_epub_url(identifier: &str, cancel: &AtomicBool) -> Result<String, String> {
     let meta_url = format!("https://archive.org/metadata/{identifier}/files");
-    let output = Command::new("curl")
-        .args(["-fsSL", "--max-time", "10", &meta_url])
-        .output()
-        .map_err(|e| format!("Failed to run curl: {e}"))?;
-
-    if !output.status.success() {
-        return Err("Metadata lookup failed".to_string());
-    }
+    let stdout = run_curl_cancellable(
+        &["-fsSL", "--connect-timeout", "3", "--max-time", "10", &meta_url],
+        cancel,
+    )?;
 
     let parsed: IaFilesResponse =
-        serde_json::from_slice(&output.stdout).map_err(|e| format!("Bad metadata: {e}"))?;
+        serde_json::from_slice(&stdout).map_err(|e| format!("Bad metadata: {e}"))?;
 
     let epub_name = parsed
         .result
@@ -330,10 +421,12 @@ fn resolve_ia_epub_url(identifier: &str) -> Result<String, String> {
         .ok_or_else(|| "No public .epub file in item".to_string())?;
 
     let encoded_name = url_encode(&epub_name);
-    Ok(format!("https://archive.org/download/{identifier}/{encoded_name}"))
+    Ok(format!(
+        "https://archive.org/download/{identifier}/{encoded_name}"
+    ))
 }
 
-fn sanitize_filename(name: &str) -> String {
+pub fn sanitize_filename(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .take(40)

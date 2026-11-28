@@ -4,15 +4,43 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use zip::ZipArchive;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ParaKind {
+    #[default]
+    Body,
+    Heading,
+    Quote,
+    ListItem,
+    Verse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Paragraph {
+    pub kind: ParaKind,
+    pub text: String,
+}
+
+impl Paragraph {
+    pub fn new(kind: ParaKind, text: impl Into<String>) -> Self {
+        Self {
+            kind,
+            text: text.into(),
+        }
+    }
+
+    pub fn body(text: impl Into<String>) -> Self {
+        Self::new(ParaKind::Body, text)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Chapter {
     pub title: String,
-    pub paragraphs: Vec<String>,
+    pub paragraphs: Vec<Paragraph>,
 }
 
 #[derive(Debug, Clone)]
 pub struct Book {
-    #[allow(dead_code)]
     pub title: String,
     pub path: PathBuf,
     pub chapters: Vec<Chapter>,
@@ -37,52 +65,105 @@ fn fallback_title(path: &Path) -> String {
     path.file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Untitled")
-        .to_string()
+        .replace('_', " ")
 }
 
 fn load_text(path: &Path) -> Result<Book, String> {
-    let content = std::fs::read_to_string(path).map_err(|e| format!("Failed to read file: {e}"))?;
-    let paragraphs = split_plain_paragraphs(&content);
+    let content =
+        std::fs::read_to_string(path).map_err(|e| format!("Failed to read file: {e}"))?;
+    let paragraphs = split_plain_paragraphs(&content)
+        .into_iter()
+        .map(Paragraph::body)
+        .collect();
+    let title = fallback_title(path);
     Ok(Book {
-        title: fallback_title(path),
+        title: title.clone(),
         path: path.to_path_buf(),
-        chapters: vec![Chapter {
-            title: fallback_title(path),
-            paragraphs,
-        }],
+        chapters: vec![Chapter { title, paragraphs }],
     })
 }
 
 fn load_markdown(path: &Path) -> Result<Book, String> {
-    let content = std::fs::read_to_string(path).map_err(|e| format!("Failed to read file: {e}"))?;
+    let content =
+        std::fs::read_to_string(path).map_err(|e| format!("Failed to read file: {e}"))?;
     let mut chapters: Vec<Chapter> = Vec::new();
     let mut cur_title = fallback_title(path);
+    let mut cur_paras: Vec<Paragraph> = Vec::new();
     let mut cur_buf = String::new();
+    let mut cur_kind = ParaKind::Body;
 
-    for line in content.lines() {
-        if let Some(heading) = line.strip_prefix("# ") {
-            let paras = split_plain_paragraphs(&cur_buf);
-            if !paras.is_empty() {
+    let flush = |buf: &mut String, kind: &mut ParaKind, paras: &mut Vec<Paragraph>| {
+        let cleaned = normalize_line(buf);
+        if !cleaned.is_empty() {
+            paras.push(Paragraph::new(*kind, cleaned));
+        }
+        buf.clear();
+        *kind = ParaKind::Body;
+    };
+
+    for raw_line in content.trim_start_matches('\u{feff}').lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            flush(&mut cur_buf, &mut cur_kind, &mut cur_paras);
+            continue;
+        }
+        if let Some(heading) = trimmed.strip_prefix("# ") {
+            flush(&mut cur_buf, &mut cur_kind, &mut cur_paras);
+            if !cur_paras.is_empty() {
                 chapters.push(Chapter {
                     title: cur_title.clone(),
-                    paragraphs: paras,
+                    paragraphs: std::mem::take(&mut cur_paras),
                 });
             }
-            cur_title = heading.trim().to_string();
-            cur_buf.clear();
-            cur_buf.push_str(heading.trim());
-            cur_buf.push_str("\n\n");
+            let h = normalize_line(heading);
+            cur_title.clone_from(&h);
+            if !h.is_empty() {
+                cur_paras.push(Paragraph::new(ParaKind::Heading, h));
+            }
+        } else if let Some(heading) = trimmed
+            .strip_prefix("## ")
+            .or_else(|| trimmed.strip_prefix("### "))
+            .or_else(|| trimmed.strip_prefix("#### "))
+        {
+            flush(&mut cur_buf, &mut cur_kind, &mut cur_paras);
+            let h = normalize_line(heading);
+            if !h.is_empty() {
+                cur_paras.push(Paragraph::new(ParaKind::Heading, h));
+            }
+        } else if let Some(quote) = trimmed.strip_prefix("> ") {
+            if cur_kind != ParaKind::Quote {
+                flush(&mut cur_buf, &mut cur_kind, &mut cur_paras);
+                cur_kind = ParaKind::Quote;
+            }
+            if !cur_buf.is_empty() {
+                cur_buf.push(' ');
+            }
+            cur_buf.push_str(quote.trim());
+        } else if let Some(item) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            flush(&mut cur_buf, &mut cur_kind, &mut cur_paras);
+            let cleaned = normalize_line(item);
+            if !cleaned.is_empty() {
+                cur_paras.push(Paragraph::new(ParaKind::ListItem, cleaned));
+            }
         } else {
-            cur_buf.push_str(line);
-            cur_buf.push('\n');
+            if cur_kind != ParaKind::Body {
+                flush(&mut cur_buf, &mut cur_kind, &mut cur_paras);
+            }
+            if !cur_buf.is_empty() {
+                cur_buf.push(' ');
+            }
+            cur_buf.push_str(trimmed);
         }
     }
 
-    let paras = split_plain_paragraphs(&cur_buf);
-    if !paras.is_empty() || chapters.is_empty() {
+    flush(&mut cur_buf, &mut cur_kind, &mut cur_paras);
+    if !cur_paras.is_empty() || chapters.is_empty() {
         chapters.push(Chapter {
             title: cur_title,
-            paragraphs: paras,
+            paragraphs: cur_paras,
         });
     }
 
@@ -101,7 +182,11 @@ fn split_plain_paragraphs(text: &str) -> Vec<String> {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
             if !current.is_empty() {
-                paragraphs.push(std::mem::take(&mut current));
+                let cleaned = normalize_line(&current);
+                if !cleaned.is_empty() {
+                    paragraphs.push(cleaned);
+                }
+                current.clear();
             }
         } else {
             if !current.is_empty() {
@@ -111,9 +196,36 @@ fn split_plain_paragraphs(text: &str) -> Vec<String> {
         }
     }
     if !current.is_empty() {
-        paragraphs.push(current);
+        let cleaned = normalize_line(&current);
+        if !cleaned.is_empty() {
+            paragraphs.push(cleaned);
+        }
     }
     paragraphs
+}
+
+#[derive(Default)]
+struct TocIndex {
+    /// File-level title (first TOC entry pointing at this file without a fragment or as fallback).
+    file_titles: HashMap<String, String>,
+    /// Fragment-level titles: `file_href -> Vec<(fragment_id, label)>`.
+    file_anchors: HashMap<String, Vec<(String, String)>>,
+}
+
+impl TocIndex {
+    fn insert(&mut self, href: String, fragment: Option<String>, label: String) {
+        if let Some(frag) = fragment.filter(|f| !f.is_empty()) {
+            let entries = self.file_anchors.entry(href.clone()).or_default();
+            if !entries.iter().any(|(id, _)| id == &frag) {
+                entries.push((frag, label.clone()));
+            }
+        }
+        self.file_titles.entry(href).or_insert(label);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.file_titles.is_empty() && self.file_anchors.is_empty()
+    }
 }
 
 fn load_epub(path: &Path) -> Result<Book, String> {
@@ -134,7 +246,7 @@ fn load_epub(path: &Path) -> Result<Book, String> {
         .descendants()
         .find(|n| n.tag_name().name() == "title")
         .and_then(|n| n.text())
-        .map(|s| s.trim().to_string())
+        .map(normalize_line)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| fallback_title(path));
 
@@ -161,24 +273,27 @@ fn load_epub(path: &Path) -> Result<Book, String> {
         }
     }
 
-    let mut toc_titles = ncx_href
-        .as_deref()
-        .and_then(|href| {
-            let dir = href.rsplit_once('/').map_or("", |(d, _)| d);
-            let base = if dir.is_empty() { String::new() } else { format!("{dir}/") };
-            read_zip_string(&mut archive, href)
-                .ok()
-                .map(|xml| parse_ncx_titles(&xml, &base))
-        })
-        .unwrap_or_default();
-
+    let mut toc = TocIndex::default();
     if let Some(href) = nav_href.as_deref() {
         let dir = href.rsplit_once('/').map_or("", |(d, _)| d);
-        let base = if dir.is_empty() { String::new() } else { format!("{dir}/") };
+        let base = if dir.is_empty() {
+            String::new()
+        } else {
+            format!("{dir}/")
+        };
         if let Ok(xml) = read_zip_string(&mut archive, href) {
-            for (k, v) in parse_nav_titles(&xml, &base) {
-                toc_titles.entry(k).or_insert(v);
-            }
+            parse_nav_titles(&xml, &base, &mut toc);
+        }
+    }
+    if let Some(href) = ncx_href.as_deref() {
+        let dir = href.rsplit_once('/').map_or("", |(d, _)| d);
+        let base = if dir.is_empty() {
+            String::new()
+        } else {
+            format!("{dir}/")
+        };
+        if let Ok(xml) = read_zip_string(&mut archive, href) {
+            parse_ncx_titles(&xml, &base, &mut toc);
         }
     }
 
@@ -196,41 +311,61 @@ fn load_epub(path: &Path) -> Result<Book, String> {
         let Ok(xhtml) = read_zip_string(&mut archive, href) else {
             continue;
         };
-        let (detected_title, paragraphs) = extract_xhtml_content(&xhtml);
-        if paragraphs.is_empty() {
+        let anchors = toc.file_anchors.get(href).map_or(&[][..], Vec::as_slice);
+        let extracted = extract_xhtml_sections(&xhtml, anchors);
+        if extracted.is_empty() {
             continue;
         }
-        let toc_title = toc_titles.get(href).cloned();
-        let starts_new_chapter =
-            if chapters.is_empty() || toc_title.is_some() || detected_title.is_some() {
+
+        let multi_section = extracted.len() > 1;
+        for (sec_idx, (sec_anchor_title, detected_title, paragraphs)) in
+            extracted.into_iter().enumerate()
+        {
+            if paragraphs.is_empty() {
+                continue;
+            }
+            let toc_title = sec_anchor_title.or_else(|| {
+                if sec_idx == 0 {
+                    toc.file_titles.get(href).cloned()
+                } else {
+                    None
+                }
+            });
+            let starts_new_chapter = if chapters.is_empty()
+                || multi_section
+                || toc_title.is_some()
+                || detected_title.is_some()
+            {
                 true
-            } else if toc_titles.is_empty() && spine_ids.len() > 30 {
+            } else if toc.is_empty() && spine_ids.len() > 30 {
                 // Scanned/OCR EPUB with no TOC: split every ~25 spine pages so TOC stays navigable.
                 idx % 25 == 0
             } else {
                 false
             };
 
-        if starts_new_chapter {
-            let fallback_heading = paragraphs.iter().take(3).find_map(|p| {
-                let len = p.chars().count();
-                let alpha = p.chars().filter(char::is_ascii_alphabetic).count();
-                if (4..=45).contains(&len)
-                    && alpha * 2 >= len
-                    && !p.ends_with([',', ';', '.'])
-                {
-                    Some(p.clone())
-                } else {
-                    None
-                }
-            });
-            let title = toc_title
-                .or(detected_title)
-                .or(fallback_heading)
-                .unwrap_or_else(|| format!("Part {}", chapters.len() + 1));
-            chapters.push(Chapter { title, paragraphs });
-        } else if let Some(cur) = chapters.last_mut() {
-            merge_continuation_paragraphs(&mut cur.paragraphs, paragraphs);
+            if starts_new_chapter {
+                let fallback_heading = paragraphs.iter().take(3).find_map(|p| {
+                    let len = p.text.chars().count();
+                    let alpha = p.text.chars().filter(char::is_ascii_alphabetic).count();
+                    if (4..=45).contains(&len)
+                        && alpha * 2 >= len
+                        && !p.text.ends_with([',', ';', '.'])
+                        && !p.text.contains('\n')
+                    {
+                        Some(p.text.clone())
+                    } else {
+                        None
+                    }
+                });
+                let title = toc_title
+                    .or(detected_title)
+                    .or(fallback_heading)
+                    .unwrap_or_else(|| format!("Part {}", chapters.len() + 1));
+                chapters.push(Chapter { title, paragraphs });
+            } else if let Some(cur) = chapters.last_mut() {
+                merge_continuation_paragraphs(&mut cur.paragraphs, paragraphs);
+            }
         }
     }
 
@@ -245,17 +380,23 @@ fn load_epub(path: &Path) -> Result<Book, String> {
     })
 }
 
-fn merge_continuation_paragraphs(existing: &mut Vec<String>, incoming: Vec<String>) {
+fn merge_continuation_paragraphs(existing: &mut Vec<Paragraph>, incoming: Vec<Paragraph>) {
     let mut iter = incoming.into_iter();
     if let (Some(prev), Some(first)) = (existing.last_mut(), iter.next()) {
-        let ends_sentence = prev.ends_with(['.', '!', '?', ':', '"', '\u{201d}', '\'', '\u{2019}', ')']);
-        let starts_lower = first.chars().next().is_some_and(char::is_lowercase);
-        if prev.ends_with('-') && prev.len() > 1 {
-            prev.pop();
-            prev.push_str(&first);
-        } else if !ends_sentence && starts_lower {
-            prev.push(' ');
-            prev.push_str(&first);
+        if prev.kind == ParaKind::Body && first.kind == ParaKind::Body {
+            let ends_sentence = prev
+                .text
+                .ends_with(['.', '!', '?', ':', '"', '\u{201d}', '\'', '\u{2019}', ')']);
+            let starts_lower = first.text.chars().next().is_some_and(char::is_lowercase);
+            if prev.text.ends_with('-') && prev.text.len() > 1 {
+                prev.text.pop();
+                prev.text.push_str(&first.text);
+            } else if !ends_sentence && starts_lower {
+                prev.text.push(' ');
+                prev.text.push_str(&first.text);
+            } else {
+                existing.push(first);
+            }
         } else {
             existing.push(first);
         }
@@ -283,10 +424,16 @@ fn parse_container_opf(xml: &str) -> Result<String, String> {
         .ok_or_else(|| "Missing rootfile full-path in container.xml".to_string())
 }
 
-fn parse_ncx_titles(xml: &str, opf_dir: &str) -> HashMap<String, String> {
-    let mut titles = HashMap::new();
+fn split_href_fragment(src: &str) -> (&str, Option<String>) {
+    match src.split_once('#') {
+        Some((path, frag)) => (path, Some(percent_decode(frag))),
+        None => (src, None),
+    }
+}
+
+fn parse_ncx_titles(xml: &str, opf_dir: &str, toc: &mut TocIndex) {
     let Ok(doc) = roxmltree::Document::parse(xml) else {
-        return titles;
+        return;
     };
     for nav in doc
         .descendants()
@@ -296,20 +443,19 @@ fn parse_ncx_titles(xml: &str, opf_dir: &str) -> HashMap<String, String> {
             .descendants()
             .find(|n| n.tag_name().name() == "text")
             .and_then(|n| n.text())
-            .map_or("", str::trim);
+            .map_or_default(normalize_line);
         let src = nav
             .descendants()
             .find(|n| n.tag_name().name() == "content")
             .and_then(|n| n.attribute("src"))
             .unwrap_or("");
         if !label.is_empty() && !src.is_empty() {
-            let clean_src = src.split('#').next().unwrap_or(src);
-            titles
-                .entry(resolve_rel(opf_dir, clean_src))
-                .or_insert_with(|| label.to_string());
+            let (clean_src, frag) = split_href_fragment(src);
+            if !clean_src.is_empty() {
+                toc.insert(resolve_rel(opf_dir, clean_src), frag, label);
+            }
         }
     }
-    titles
 }
 
 fn resolve_rel(base_dir: &str, href: &str) -> String {
@@ -350,28 +496,31 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn parse_nav_titles(xml: &str, nav_dir: &str) -> HashMap<String, String> {
-    let mut titles = HashMap::new();
+fn parse_nav_titles(xml: &str, nav_dir: &str, toc: &mut TocIndex) {
     let Ok(doc) = roxmltree::Document::parse(xml) else {
-        return titles;
+        return;
     };
-    for a in doc
+    let toc_nav = doc.descendants().find(|n| {
+        n.is_element()
+            && n.tag_name().name().eq_ignore_ascii_case("nav")
+            && n.attributes()
+                .any(|a| a.name().ends_with("type") && a.value().eq_ignore_ascii_case("toc"))
+    });
+    let root = toc_nav.unwrap_or_else(|| doc.root());
+    for a in root
         .descendants()
         .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("a"))
     {
         if let Some(href) = a.attribute("href") {
-            let label = normalize_ws(&collect_inline_text(a));
+            let label = normalize_line(&collect_inline_text(a));
             if !label.is_empty() {
-                let clean_src = href.split('#').next().unwrap_or(href);
+                let (clean_src, frag) = split_href_fragment(href);
                 if !clean_src.is_empty() {
-                    titles
-                        .entry(resolve_rel(nav_dir, clean_src))
-                        .or_insert(label);
+                    toc.insert(resolve_rel(nav_dir, clean_src), frag, label);
                 }
             }
         }
     }
-    titles
 }
 
 fn is_page_artifact(s: &str) -> bool {
@@ -406,60 +555,182 @@ fn is_page_artifact(s: &str) -> bool {
     false
 }
 
-fn extract_xhtml_content(xhtml: &str) -> (Option<String>, Vec<String>) {
-    if let Ok(doc) = roxmltree::Document::parse(xhtml) {
-        let mut title = None;
-        let mut paragraphs = Vec::new();
-        let body = doc
-            .descendants()
-            .find(|n| n.tag_name().name().eq_ignore_ascii_case("body"))
-            .unwrap_or_else(|| doc.root());
+fn is_block_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "li" | "blockquote" | "pre"
+    )
+}
 
-        for node in body.descendants() {
-            if !node.is_element() {
-                continue;
+fn is_heading_tag(tag: &str) -> bool {
+    matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+}
+
+fn has_descendant_block(node: roxmltree::Node) -> bool {
+    node.descendants().skip(1).any(|child| {
+        child.is_element() && is_block_tag(&child.tag_name().name().to_ascii_lowercase())
+    })
+}
+
+struct ExtractState<'a> {
+    anchor_map: HashMap<&'a str, &'a str>,
+    sections: Vec<(Option<String>, Option<String>, Vec<Paragraph>)>,
+}
+
+impl<'a> ExtractState<'a> {
+    fn new(anchors: &'a [(String, String)]) -> Self {
+        let mut anchor_map = HashMap::new();
+        for (id, label) in anchors {
+            anchor_map.entry(id.as_str()).or_insert(label.as_str());
+        }
+        Self {
+            anchor_map,
+            sections: vec![(None, None, Vec::new())],
+        }
+    }
+
+    fn maybe_start_anchor(&mut self, node: roxmltree::Node) {
+        if let Some(id) = node.attribute("id") {
+            if let Some(&label) = self.anchor_map.get(id) {
+                if let Some(last) = self.sections.last_mut() {
+                    if last.2.is_empty() && last.0.is_none() {
+                        last.0 = Some(label.to_string());
+                        return;
+                    }
+                }
+                self.sections
+                    .push((Some(label.to_string()), None, Vec::new()));
             }
-            let tag = node.tag_name().name().to_ascii_lowercase();
-            if matches!(
-                tag.as_str(),
-                "h1" | "h2" | "h3" | "h4" | "p" | "li" | "blockquote"
-            ) {
-                let text = collect_inline_text(node);
-                let normalized = normalize_ws(&text);
+        }
+    }
+
+    fn push_para(&mut self, para: Paragraph, is_heading: bool) {
+        if let Some(sec) = self.sections.last_mut() {
+            if is_heading && sec.1.is_none() {
+                sec.1 = Some(para.text.replace('\n', " "));
+            }
+            sec.2.push(para);
+        }
+    }
+
+    fn walk(&mut self, node: roxmltree::Node, in_quote: bool, in_list_item: bool) {
+        if !node.is_element() {
+            return;
+        }
+        if is_pagebreak_node(node) {
+            return;
+        }
+        let tag = node.tag_name().name().to_ascii_lowercase();
+        if matches!(tag.as_str(), "head" | "style" | "script" | "title" | "svg") {
+            return;
+        }
+
+        self.maybe_start_anchor(node);
+
+        let now_quote = in_quote || tag == "blockquote";
+        let now_list = in_list_item || tag == "li";
+
+        if is_block_tag(&tag) {
+            if has_descendant_block(node) {
+                for child in node.children() {
+                    self.walk(child, now_quote, now_list);
+                }
+                return;
+            }
+            let raw = collect_inline_text(node);
+            let normalized = normalize_block_text(&raw);
+            if !normalized.is_empty() && !is_page_artifact(&normalized) {
+                let kind = if is_heading_tag(&tag) {
+                    ParaKind::Heading
+                } else if normalized.contains('\n') {
+                    ParaKind::Verse
+                } else if now_list {
+                    ParaKind::ListItem
+                } else if now_quote {
+                    ParaKind::Quote
+                } else {
+                    ParaKind::Body
+                };
+                self.push_para(Paragraph::new(kind, normalized), is_heading_tag(&tag));
+            }
+            return;
+        }
+
+        // Handle bare-text <div> (no block children) as a paragraph.
+        if tag == "div" && !has_descendant_block(node) {
+            let has_child_div = node
+                .children()
+                .any(|c| c.is_element() && c.tag_name().name().eq_ignore_ascii_case("div"));
+            if !has_child_div {
+                let raw = collect_inline_text(node);
+                let normalized = normalize_block_text(&raw);
                 if !normalized.is_empty() && !is_page_artifact(&normalized) {
-                    if title.is_none() && matches!(tag.as_str(), "h1" | "h2" | "h3" | "h4") {
-                        title = Some(normalized.clone());
-                    }
-                    if tag == "li" {
-                        paragraphs.push(format!("• {normalized}"));
+                    let kind = if normalized.contains('\n') {
+                        ParaKind::Verse
+                    } else if now_quote {
+                        ParaKind::Quote
                     } else {
-                        paragraphs.push(normalized);
-                    }
+                        ParaKind::Body
+                    };
+                    self.push_para(Paragraph::new(kind, normalized), false);
+                    return;
                 }
             }
         }
 
-        if !paragraphs.is_empty() {
-            return (title, paragraphs);
+        for child in node.children() {
+            self.walk(child, now_quote, now_list);
+        }
+    }
+}
+
+fn extract_xhtml_sections(
+    xhtml: &str,
+    anchors: &[(String, String)],
+) -> Vec<(Option<String>, Option<String>, Vec<Paragraph>)> {
+    if let Ok(doc) = roxmltree::Document::parse(xhtml) {
+        let body = doc
+            .descendants()
+            .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("body"))
+            .unwrap_or_else(|| doc.root());
+
+        let mut state = ExtractState::new(anchors);
+        for child in body.children() {
+            state.walk(child, false, false);
+        }
+
+        let non_empty: Vec<_> = state
+            .sections
+            .into_iter()
+            .filter(|(_, _, paras)| !paras.is_empty())
+            .collect();
+        if !non_empty.is_empty() {
+            return non_empty;
         }
     }
 
     // Fallback tag-stripper for non-well-formed HTML.
     let stripped = strip_html_tags(xhtml);
-    let paragraphs = split_plain_paragraphs(&stripped)
+    let paragraphs: Vec<Paragraph> = split_plain_paragraphs(&stripped)
         .into_iter()
         .filter(|p| !is_page_artifact(p))
+        .map(Paragraph::body)
         .collect();
-    (None, paragraphs)
+    if paragraphs.is_empty() {
+        Vec::new()
+    } else {
+        vec![(None, None, paragraphs)]
+    }
 }
 
 fn is_pagebreak_node(node: roxmltree::Node) -> bool {
     if !node.is_element() {
         return false;
     }
-    let has_pb_class = node
-        .attribute("class")
-        .is_some_and(|c| c.to_ascii_lowercase().contains("pagenum") || c.to_ascii_lowercase().contains("pagebreak"));
+    let has_pb_class = node.attribute("class").is_some_and(|c| {
+        let low = c.to_ascii_lowercase();
+        low.contains("pagenum") || low.contains("pagebreak")
+    });
     let has_pb_type = node
         .attributes()
         .any(|a| a.name().ends_with("type") && a.value().eq_ignore_ascii_case("pagebreak"));
@@ -477,17 +748,26 @@ fn collect_inline_text(node: roxmltree::Node) -> String {
                 out.push_str(t);
             }
         } else if child.is_element() && child.tag_name().name().eq_ignore_ascii_case("br") {
-            out.push(' ');
+            out.push('\n');
         }
     }
     out
 }
 
-fn normalize_ws(s: &str) -> String {
+fn normalize_block_text(s: &str) -> String {
+    let lines: Vec<String> = s
+        .split('\n')
+        .map(normalize_line)
+        .filter(|l| !l.is_empty())
+        .collect();
+    lines.join("\n")
+}
+
+fn normalize_line(s: &str) -> String {
     let mut normalized_punct = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
-            '\u{feff}' => {}
+            '\u{feff}' | '\u{00ad}' | '\u{200b}' | '\u{200c}' | '\u{200d}' => {}
             '\u{2018}' | '\u{2019}' | '\u{201a}' | '`' => normalized_punct.push('\''),
             '\u{201c}' | '\u{201d}' | '\u{201e}' | '\u{00ab}' | '\u{00bb}' | '\u{2039}'
             | '\u{203a}' => normalized_punct.push('"'),
@@ -550,13 +830,57 @@ fn strip_html_tags(input: &str) -> String {
 }
 
 fn decode_entities(s: &str) -> String {
-    s.replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&#39;", "'")
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(rest.get(..amp).unwrap_or(""));
+        let after = rest.get(amp + 1..).unwrap_or("");
+        if let Some(semi) = after.find(';') {
+            let entity = after.get(..semi).unwrap_or("");
+            if semi <= 12 {
+                if let Some(decoded) = decode_single_entity(entity) {
+                    out.push_str(&decoded);
+                    rest = after.get(semi + 1..).unwrap_or("");
+                    continue;
+                }
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_single_entity(entity: &str) -> Option<String> {
+    if let Some(hex) = entity
+        .strip_prefix("#x")
+        .or_else(|| entity.strip_prefix("#X"))
+    {
+        return u32::from_str_radix(hex, 16)
+            .ok()
+            .and_then(char::from_u32)
+            .map(|c| c.to_string());
+    }
+    if let Some(dec) = entity.strip_prefix('#') {
+        return dec
+            .parse::<u32>()
+            .ok()
+            .and_then(char::from_u32)
+            .map(|c| c.to_string());
+    }
+    let mapped = match entity {
+        "nbsp" => " ",
+        "amp" => "&",
+        "lt" => "<",
+        "gt" => ">",
+        "quot" | "ldquo" | "rdquo" => "\"",
+        "apos" | "lsquo" | "rsquo" => "'",
+        "mdash" | "ndash" => "-",
+        "hellip" => "...",
+        _ => return None,
+    };
+    Some(mapped.to_string())
 }
 
 #[cfg(test)]
@@ -568,7 +892,7 @@ mod tests {
     #[test]
     fn punctuation_and_artifact_filtering() {
         assert_eq!(
-            normalize_ws("\u{feff}“Hello”―world…\u{00a0}‘test’‚„‹›"),
+            normalize_line("\u{feff}\u{00ad}\u{200b}“Hello”―world…\u{00a0}‘test’‚„‹›"),
             "\"Hello\"-world... 'test''\"\"\""
         );
         assert!(is_page_artifact(""));
@@ -579,7 +903,7 @@ mod tests {
         assert!(is_page_artifact("Digitized by Microsoft®"));
         assert!(!is_page_artifact("1234567890123456789")); // > 18 chars
         assert!(!is_page_artifact("This is a normal sentence."));
-        assert_eq!(fallback_title(Path::new("/tmp/MyBook.txt")), "MyBook");
+        assert_eq!(fallback_title(Path::new("/tmp/My_Book.txt")), "My Book");
         assert_eq!(
             split_plain_paragraphs("Line one\nline two\n\nPara two"),
             vec!["Line one line two", "Para two"]
@@ -588,41 +912,100 @@ mod tests {
 
     #[test]
     fn continuation_paragraph_reflow_and_hyphen_join() {
-        let mut existing = vec!["The quick brown fox jump-".to_string()];
+        let mut existing = vec![Paragraph::body("The quick brown fox jump-")];
         merge_continuation_paragraphs(
             &mut existing,
-            vec!["ed over".to_string(), "Next para.".to_string()],
+            vec![Paragraph::body("ed over"), Paragraph::body("Next para.")],
         );
-        assert_eq!(existing, vec!["The quick brown fox jumped over", "Next para."]);
+        assert_eq!(
+            existing.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(),
+            vec!["The quick brown fox jumped over", "Next para."]
+        );
 
-        let mut mid_sentence = vec!["It was the best of".to_string()];
-        merge_continuation_paragraphs(&mut mid_sentence, vec!["times.".to_string()]);
-        assert_eq!(mid_sentence, vec!["It was the best of times."]);
+        let mut mid_sentence = vec![Paragraph::body("It was the best of")];
+        merge_continuation_paragraphs(&mut mid_sentence, vec![Paragraph::body("times.")]);
+        assert_eq!(
+            mid_sentence.first().map(|p| p.text.as_str()),
+            Some("It was the best of times.")
+        );
 
         // Single-char '-' should not strip as hyphenated word
-        let mut dash = vec!["-".to_string()];
-        merge_continuation_paragraphs(&mut dash, vec!["next".to_string()]);
-        assert_eq!(dash, vec!["- next"]);
+        let mut dash = vec![Paragraph::body("-")];
+        merge_continuation_paragraphs(&mut dash, vec![Paragraph::body("next")]);
+        assert_eq!(dash.first().map(|p| p.text.as_str()), Some("- next"));
     }
 
     #[test]
-    fn nav_xhtml_and_html_fallback_and_chunking() {
-        let nav_xml = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><nav><ol><li><a href="ch1.xhtml#p1">Part One</a></li></ol></nav></body></html>"#;
-        let nav = parse_nav_titles(nav_xml, "OEBPS/");
-        assert_eq!(nav.get("OEBPS/ch1.xhtml").map(String::as_str), Some("Part One"));
+    fn nested_blockquote_list_poetry_and_fragments() {
+        let xhtml = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+            <section id="s1">
+                <h1>Opening</h1>
+                <blockquote><p>Quoted once only.</p></blockquote>
+                <ul><li><p>Item once only.</p></li></ul>
+                <p>Line one<br/>Line two</p>
+            </section>
+            <section id="s2">
+                <h2>Second Part</h2>
+                <p>After fragment.</p>
+            </section>
+        </body></html>"#;
+        let anchors = vec![
+            ("s1".to_string(), "Part One".to_string()),
+            ("s2".to_string(), "Part Two".to_string()),
+        ];
+        let sections = extract_xhtml_sections(xhtml, &anchors);
+        assert_eq!(sections.len(), 2);
+        let first_paras = &sections.first().map_or_default(|s| s.2.clone());
+        // No duplicates for blockquote<p> or li<p>!
+        assert_eq!(first_paras.len(), 4);
+        assert_eq!(first_paras.first().map(|p| p.kind), Some(ParaKind::Heading));
+        assert_eq!(
+            first_paras.get(1),
+            Some(&Paragraph::new(ParaKind::Quote, "Quoted once only."))
+        );
+        assert_eq!(
+            first_paras.get(2),
+            Some(&Paragraph::new(ParaKind::ListItem, "Item once only."))
+        );
+        assert_eq!(
+            first_paras.get(3),
+            Some(&Paragraph::new(ParaKind::Verse, "Line one\nLine two"))
+        );
+        assert_eq!(
+            sections.get(1).and_then(|s| s.0.as_deref()),
+            Some("Part Two")
+        );
+    }
 
-        let html = "<p>A</p><div>B</div><br/><h1>C</h1>";
+    #[test]
+    fn nav_xhtml_and_html_fallback_and_entities() {
+        let nav_xml = r#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol><li><a href="ch1.xhtml#p1">Part One</a></li></ol></nav></body></html>"#;
+        let mut toc = TocIndex::default();
+        parse_nav_titles(nav_xml, "OEBPS/", &mut toc);
+        assert_eq!(
+            toc.file_titles.get("OEBPS/ch1.xhtml").map(String::as_str),
+            Some("Part One")
+        );
+        assert_eq!(
+            toc.file_anchors
+                .get("OEBPS/ch1.xhtml")
+                .and_then(|v| v.first()),
+            Some(&("p1".to_string(), "Part One".to_string()))
+        );
+
+        let html = "<p>A &#8212; &#x2014; &mdash;</p><div>B</div><br/><h1>C</h1>";
         let stripped = strip_html_tags(html);
-        assert!(stripped.contains("A\nB\n\nC"));
-
-        let (_t, paras) = extract_xhtml_content("<div><p>One</p><p>Two</p></div>");
-        assert_eq!(paras, vec!["One", "Two"]);
+        assert!(stripped.contains("A \u{2014} \u{2014} -"));
+        assert!(stripped.contains("B\n\nC"));
     }
 
     #[test]
     fn markdown_chapter_splitting_and_epub_loading() {
         let md_path = std::env::temp_dir().join("zread_test_md.md");
-        let _ = std::fs::write(&md_path, "# First\n\nHello world.\n\n# Second\n\nBye world.\n");
+        let _ = std::fs::write(
+            &md_path,
+            "# First\n\n> Quoted line.\n\n- Bullet item\n\nHello world.\n\n# Second\n\nBye world.\n",
+        );
         let md_book = Book::load(&md_path);
         let _ = std::fs::remove_file(&md_path);
         assert!(md_book.is_ok());
@@ -630,6 +1013,14 @@ mod tests {
             assert_eq!(b.chapters.len(), 2);
             assert_eq!(b.chapters.first().map(|c| c.title.as_str()), Some("First"));
             assert_eq!(b.chapters.get(1).map(|c| c.title.as_str()), Some("Second"));
+            assert_eq!(
+                b.chapters.first().and_then(|c| c.paragraphs.get(1)).map(|p| p.kind),
+                Some(ParaKind::Quote)
+            );
+            assert_eq!(
+                b.chapters.first().and_then(|c| c.paragraphs.get(2)).map(|p| p.kind),
+                Some(ParaKind::ListItem)
+            );
         }
 
         // Build a minimal real EPUB in temp_dir and load it
@@ -643,7 +1034,7 @@ mod tests {
             );
             let _ = z.start_file("OEBPS/content.opf", opts);
             let _ = z.write_all(
-                br#"<package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Sample</dc:title></metadata><manifest><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine toc="ncx"><itemref idref="c1"/></spine></package>"#,
+                br#"<package xmlns="http://www.idpf.org/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Sample</dc:title></metadata><manifest><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine toc="ncx"><itemref idref="c1"/></spine></package>"#,
             );
             let _ = z.start_file("OEBPS/toc.ncx", opts);
             let _ = z.write_all(
@@ -662,7 +1053,10 @@ mod tests {
             assert_eq!(b.title, "Sample");
             assert_eq!(b.chapters.first().map(|c| c.title.as_str()), Some("Intro"));
             assert_eq!(
-                b.chapters.first().and_then(|c| c.paragraphs.first()).map(String::as_str),
+                b.chapters
+                    .first()
+                    .and_then(|c| c.paragraphs.first())
+                    .map(|p| p.text.as_str()),
                 Some("Hello EPUB.")
             );
         }
@@ -670,7 +1064,13 @@ mod tests {
 
     #[test]
     fn resolve_rel_and_percent_decode() {
-        assert_eq!(resolve_rel("OEBPS/", "../Text/ch%201.xhtml"), "Text/ch 1.xhtml");
-        assert_eq!(strip_html_tags("<p>Hi<style>x</style> &amp; Bye</p>").trim(), "Hi & Bye");
+        assert_eq!(
+            resolve_rel("OEBPS/", "../Text/ch%201.xhtml"),
+            "Text/ch 1.xhtml"
+        );
+        assert_eq!(
+            strip_html_tags("<p>Hi<style>x</style> &amp; Bye</p>").trim(),
+            "Hi & Bye"
+        );
     }
 }

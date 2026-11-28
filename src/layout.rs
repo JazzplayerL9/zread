@@ -1,17 +1,24 @@
-use crate::book::Book;
+use crate::book::{Book, ParaKind, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Debug, Clone)]
 pub struct RenderedLine {
     pub text: String,
+    pub kind: ParaKind,
     pub chapter_idx: usize,
     pub para_idx: usize,
     pub char_offset: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageLine {
+    pub text: String,
+    pub kind: ParaKind,
+}
+
 #[derive(Debug, Clone)]
 pub struct Page {
-    pub lines: Vec<String>,
+    pub lines: Vec<PageLine>,
     pub start_chapter: usize,
     pub start_para: usize,
     pub start_char: usize,
@@ -38,18 +45,41 @@ pub fn paginate_book(
     for (ch_idx, chapter) in book.chapters.iter().enumerate() {
         chapter_first_line.push(all_lines.len());
         for (p_idx, para) in chapter.paragraphs.iter().enumerate() {
-            let indent = compact_paragraphs && p_idx > 0;
-            for (wrapped, char_offset) in wrap_paragraph(para, wrap_width, indent) {
+            let prev_is_body = p_idx > 0
+                && chapter
+                    .paragraphs
+                    .get(p_idx - 1)
+                    .is_some_and(|p| p.kind == ParaKind::Body);
+            let compact_indent = compact_paragraphs && para.kind == ParaKind::Body && prev_is_body;
+
+            if para.kind == ParaKind::Heading
+                && !all_lines.is_empty()
+                && all_lines.last().is_some_and(|l| !l.text.is_empty())
+            {
+                all_lines.push(RenderedLine {
+                    text: String::new(),
+                    kind: ParaKind::Body,
+                    chapter_idx: ch_idx,
+                    para_idx: p_idx,
+                    char_offset: 0,
+                });
+            }
+
+            for (wrapped, char_offset) in wrap_styled_paragraph(para, wrap_width, compact_indent) {
                 all_lines.push(RenderedLine {
                     text: wrapped,
+                    kind: para.kind,
                     chapter_idx: ch_idx,
                     para_idx: p_idx,
                     char_offset,
                 });
             }
-            if !compact_paragraphs {
+
+            let add_blank = !compact_paragraphs || para.kind == ParaKind::Heading;
+            if add_blank {
                 all_lines.push(RenderedLine {
                     text: String::new(),
+                    kind: ParaKind::Body,
                     chapter_idx: ch_idx,
                     para_idx: p_idx,
                     char_offset: 0,
@@ -61,6 +91,7 @@ pub fn paginate_book(
     if all_lines.is_empty() {
         all_lines.push(RenderedLine {
             text: "(Empty book)".to_string(),
+            kind: ParaKind::Body,
             chapter_idx: 0,
             para_idx: 0,
             char_offset: 0,
@@ -76,7 +107,13 @@ pub fn paginate_book(
         }
         let end = (idx + page_height).min(all_lines.len());
         let slice = all_lines.get(idx..end).unwrap_or_default();
-        let lines = slice.iter().map(|l| l.text.clone()).collect();
+        let lines = slice
+            .iter()
+            .map(|l| PageLine {
+                text: l.text.clone(),
+                kind: l.kind,
+            })
+            .collect();
         pages.push(Page {
             lines,
             start_chapter: first.chapter_idx,
@@ -88,7 +125,10 @@ pub fn paginate_book(
 
     if pages.is_empty() {
         pages.push(Page {
-            lines: vec!["(Empty book)".to_string()],
+            lines: vec![PageLine {
+                text: "(Empty book)".to_string(),
+                kind: ParaKind::Body,
+            }],
             start_chapter: 0,
             start_para: 0,
             start_char: 0,
@@ -124,6 +164,105 @@ pub fn find_page_for_position(
     let target = (chapter, para, char_offset);
     let idx = pages.partition_point(|p| (p.start_chapter, p.start_para, p.start_char) <= target);
     idx.saturating_sub(1)
+}
+
+/// Full-paragraph search (catches multi-word queries that wrap across lines).
+/// Returns `(Vec<(page_idx, snippet)>, truncated)`.
+pub fn paragraph_search_matches(
+    book: &Book,
+    pages: &[Page],
+    query: &str,
+    max_matches: usize,
+) -> (Vec<(usize, String)>, bool) {
+    let q = query.trim().to_ascii_lowercase();
+    if q.len() < 2 {
+        return (Vec::new(), false);
+    }
+    let mut matches: Vec<(usize, String)> = Vec::new();
+    let mut truncated = false;
+
+    'outer: for (ch_idx, chapter) in book.chapters.iter().enumerate() {
+        for (p_idx, para) in chapter.paragraphs.iter().enumerate() {
+            let flat = para.text.replace('\n', " ");
+            let lower = flat.to_ascii_lowercase();
+            let mut search_from = 0usize;
+            while let Some(rel_byte) = lower.get(search_from..).and_then(|s| s.find(&q)) {
+                let abs_byte = search_from + rel_byte;
+                let char_pos = lower
+                    .get(..abs_byte)
+                    .map_or(0, |prefix| prefix.chars().count());
+                let page_idx = find_page_for_position(pages, ch_idx, p_idx, char_pos);
+                if matches.last().is_none_or(|(pg, _)| *pg != page_idx) {
+                    if matches.len() >= max_matches {
+                        truncated = true;
+                        break 'outer;
+                    }
+                    let snippet = build_snippet(&flat, char_pos, 32);
+                    matches.push((page_idx, snippet));
+                }
+                search_from = abs_byte + q.len();
+            }
+        }
+    }
+
+    (matches, truncated)
+}
+
+fn build_snippet(text: &str, match_char: usize, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        return text.to_string();
+    }
+    let start = match_char.saturating_sub(max_chars / 3);
+    let end = (start + max_chars).min(chars.len());
+    let slice: String = chars.get(start..end).unwrap_or_default().iter().collect();
+    let trimmed = slice.trim();
+    if start > 0 {
+        format!("…{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn wrap_styled_paragraph(
+    para: &Paragraph,
+    width: usize,
+    compact_indent: bool,
+) -> Vec<(String, usize)> {
+    match para.kind {
+        ParaKind::Verse => {
+            let mut out = Vec::new();
+            let mut base_offset = 0usize;
+            for verse_line in para.text.split('\n') {
+                let wrapped = wrap_paragraph(verse_line, width, false);
+                for (line, rel_off) in wrapped {
+                    out.push((line, base_offset + rel_off));
+                }
+                base_offset += verse_line.chars().count() + 1;
+            }
+            out
+        }
+        ParaKind::Quote => {
+            let inner_w = width.saturating_sub(2).max(10);
+            wrap_paragraph(&para.text, inner_w, false)
+                .into_iter()
+                .map(|(line, off)| (format!("  {line}"), off))
+                .collect()
+        }
+        ParaKind::ListItem => {
+            let inner_w = width.saturating_sub(2).max(10);
+            wrap_paragraph(&para.text, inner_w, false)
+                .into_iter()
+                .enumerate()
+                .map(|(i, (line, off))| {
+                    let prefix = if i == 0 { "• " } else { "  " };
+                    (format!("{prefix}{line}"), off)
+                })
+                .collect()
+        }
+        ParaKind::Heading => wrap_paragraph(&para.text, width, false),
+        ParaKind::Body => wrap_paragraph(&para.text, width, compact_indent),
+    }
 }
 
 fn wrap_paragraph(para: &str, width: usize, indent: bool) -> Vec<(String, usize)> {
@@ -171,7 +310,11 @@ fn wrap_paragraph(para: &str, width: usize, indent: bool) -> Vec<(String, usize)
                 current.push_str(word);
                 current_len += extra + word_len;
             } else {
-                lines.push((std::mem::take(&mut current), line_start_char));
+                if current == "  " {
+                    current.clear();
+                } else {
+                    lines.push((std::mem::take(&mut current), line_start_char));
+                }
                 current_len = 0;
                 line_start_char = piece_start_char;
                 if word_len <= width {
@@ -193,7 +336,7 @@ fn wrap_paragraph(para: &str, width: usize, indent: bool) -> Vec<(String, usize)
         }
     }
 
-    if !current.is_empty() {
+    if !current.is_empty() && current != "  " {
         lines.push((current, line_start_char));
     }
     lines
@@ -290,12 +433,10 @@ mod tests {
                 "listic end-",
             ]
         );
-        // Slash-separated URLs/tokens break cleanly after '/'
         assert_eq!(
             wrapped_lines("https://cardputer.cc/docs", 16),
             vec!["https://", "cardputer.cc/", "docs"]
         );
-        // Exact-width hard-wrapped word (no remainder)
         assert_eq!(wrapped_lines("abcd", 2), vec!["ab", "cd"]);
     }
 
@@ -308,15 +449,15 @@ mod tests {
                 Chapter {
                     title: "C1".to_string(),
                     paragraphs: vec![
-                        "One".to_string(),
-                        "Two".to_string(),
-                        "Three".to_string(),
-                        "ThreeB".to_string(),
+                        Paragraph::body("One"),
+                        Paragraph::body("Two"),
+                        Paragraph::body("Three"),
+                        Paragraph::body("ThreeB"),
                     ],
                 },
                 Chapter {
                     title: "C2".to_string(),
-                    paragraphs: vec!["Four".to_string()],
+                    paragraphs: vec![Paragraph::body("Four")],
                 },
             ],
         };
@@ -324,13 +465,18 @@ mod tests {
         let compact = paginate_book(&book, 20, 3, true);
         assert!(compact.pages.len() < relaxed.pages.len());
         assert_eq!(compact.chapter_start_pages.len(), 2);
-        // Compact mode indents subsequent paragraphs by 2 spaces
         assert_eq!(
-            compact.pages.first().and_then(|p| p.lines.get(1)).map(String::as_str),
+            compact
+                .pages
+                .first()
+                .and_then(|p| p.lines.get(1))
+                .map(|l| l.text.as_str()),
             Some("  Two")
         );
-        // Relaxed has leading blank lines skipped at page boundaries
-        assert!(relaxed.pages.iter().all(|p| p.lines.first().is_some_and(|l| !l.is_empty())));
+        assert!(relaxed
+            .pages
+            .iter()
+            .all(|p| p.lines.first().is_some_and(|l| !l.text.is_empty())));
         let c2_page = find_page_for_position(&relaxed.pages, 1, 0, 0);
         assert_eq!(relaxed.pages.get(c2_page).map(|p| p.start_chapter), Some(1));
     }
@@ -346,7 +492,7 @@ mod tests {
             path: PathBuf::from("long.txt"),
             chapters: vec![Chapter {
                 title: "C1".to_string(),
-                paragraphs: vec![long_para],
+                paragraphs: vec![Paragraph::body(long_para)],
             }],
         };
         let pag = paginate_book(&book, 20, 4, false);
@@ -360,5 +506,35 @@ mod tests {
             );
             assert_eq!(found, idx);
         }
+    }
+
+    #[test]
+    fn verse_quote_list_and_cross_line_search() {
+        let book = Book {
+            title: "Poems".to_string(),
+            path: PathBuf::from("poems.epub"),
+            chapters: vec![Chapter {
+                title: "The Raven".to_string(),
+                paragraphs: vec![
+                    Paragraph::new(ParaKind::Verse, "Once upon a midnight\nWhile I pondered"),
+                    Paragraph::new(ParaKind::Quote, "Nevermore said the raven"),
+                    Paragraph::new(ParaKind::ListItem, "First stanza"),
+                ],
+            }],
+        };
+        let pag = paginate_book(&book, 14, 10, true);
+        let all: Vec<&str> = pag
+            .pages
+            .first()
+            .map_or_default(|p| p.lines.iter().map(|l| l.text.as_str()).collect());
+        assert!(all.contains(&"Once upon a"));
+        assert!(all.contains(&"While I"));
+        assert!(all.iter().any(|l| l.starts_with("  Nevermore")));
+        assert!(all.iter().any(|l| l.starts_with("• First")));
+
+        // Phrase wrapping across lines ("midnight While") still matches!
+        let (hits, truncated) = paragraph_search_matches(&book, &pag.pages, "midnight while", 30);
+        assert!(!truncated);
+        assert_eq!(hits.len(), 1);
     }
 }

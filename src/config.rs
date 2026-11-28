@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -10,6 +10,7 @@ pub struct Config {
     pub margin: u16,
     pub compact_paragraphs: bool,
     pub zen_mode: bool,
+    pub sort_by_recent: bool,
     pub wpm: u16,
     pub resume_last_book: bool,
     pub esc_quit_hold_ms: u64,
@@ -24,6 +25,7 @@ impl Default for Config {
             margin: 1,
             compact_paragraphs: false,
             zen_mode: false,
+            sort_by_recent: true,
             wpm: 260,
             resume_last_book: true,
             esc_quit_hold_ms: 3000,
@@ -42,7 +44,7 @@ impl Config {
         Self::load_from(&path)
     }
 
-    pub fn load_from(path: &PathBuf) -> Self {
+    pub fn load_from(path: &Path) -> Self {
         if let Ok(raw) = std::fs::read_to_string(path) {
             if let Ok(cfg) = serde_json::from_str::<Config>(&raw) {
                 return cfg;
@@ -57,7 +59,7 @@ impl Config {
         self.save_to(&Self::config_path());
     }
 
-    pub fn save_to(&self, path: &PathBuf) {
+    pub fn save_to(&self, path: &Path) {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -123,6 +125,9 @@ mod tests {
             margin: 2,
             compact_paragraphs: true,
             zen_mode: true,
+            sort_by_recent: false,
+            theme: "Amber".to_string(),
+            wpm: 320,
             ..Config::default()
         };
         cfg.save_to(&path);
@@ -130,6 +135,9 @@ mod tests {
         assert_eq!(loaded.margin, 2);
         assert!(loaded.compact_paragraphs);
         assert!(loaded.zen_mode);
+        assert!(!loaded.sort_by_recent);
+        assert_eq!(loaded.theme, "Amber");
+        assert_eq!(loaded.wpm, 320);
         let _ = std::fs::remove_file(&path);
     }
 }

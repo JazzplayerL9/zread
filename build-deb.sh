@@ -2,7 +2,7 @@
 set -euo pipefail
 
 PKG="zread"
-VER="0.2.2"
+VER=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
 REV="1"
 ARCH="arm64"
 OUT="${PKG}_${VER}-${REV}_${ARCH}.deb"
