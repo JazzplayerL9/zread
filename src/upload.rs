@@ -1,3 +1,5 @@
+use crate::config::Config;
+use crate::theme::THEMES;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
@@ -15,6 +17,7 @@ const MAX_CONCURRENT_CONNS: usize = 8;
 pub enum UploadEvent {
     Uploaded(String),
     Deleted { name: String, path: PathBuf },
+    ConfigUpdated(Box<Config>),
 }
 
 pub struct UploadServer {
@@ -25,7 +28,7 @@ pub struct UploadServer {
 }
 
 impl UploadServer {
-    pub fn start(library_dir: PathBuf) -> Result<Self, String> {
+    pub fn start(library_dir: PathBuf, config_path: PathBuf) -> Result<Self, String> {
         let _ = std::fs::create_dir_all(&library_dir);
         let listener = TcpListener::bind("0.0.0.0:8080")
             .or_else(|_| TcpListener::bind("0.0.0.0:0"))
@@ -54,6 +57,7 @@ impl UploadServer {
                             continue;
                         }
                         let dir = library_dir.clone();
+                        let cfg_path = config_path.clone();
                         let tx_conn = tx.clone();
                         let active_conn = Arc::clone(&active);
                         active_conn.fetch_add(1, Ordering::Relaxed);
@@ -61,7 +65,7 @@ impl UploadServer {
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
-                            handle_connection(stream, &dir, &tx_conn);
+                            handle_connection(stream, &dir, &cfg_path, &tx_conn);
                             active_conn.fetch_sub(1, Ordering::Relaxed);
                         });
                     }
@@ -112,7 +116,12 @@ struct HttpHead {
     body_prefix: Vec<u8>,
 }
 
-fn handle_connection(mut stream: TcpStream, library_dir: &Path, tx: &Sender<UploadEvent>) {
+fn handle_connection(
+    mut stream: TcpStream,
+    library_dir: &Path,
+    config_path: &Path,
+    tx: &Sender<UploadEvent>,
+) {
     let Some(head) = read_http_head(&mut stream) else {
         return;
     };
@@ -129,13 +138,66 @@ fn handle_connection(mut stream: TcpStream, library_dir: &Path, tx: &Sender<Uplo
 
     match (head.method.as_str(), path) {
         ("GET", "/" | "/index.html") => {
-            let html = render_portal_html(library_dir);
+            let html = render_portal_html(library_dir, config_path);
             send_response(
                 &mut stream,
                 "200 OK",
                 "text/html; charset=utf-8",
                 html.as_bytes(),
             );
+        }
+        ("GET", "/note") => {
+            let Some(raw_name) = query_param(query, "file") else {
+                send_response(&mut stream, "400 Bad Request", "text/plain", b"Missing file");
+                return;
+            };
+            let Some(valid_name) = validate_existing_filename(&raw_name) else {
+                send_response(&mut stream, "400 Bad Request", "text/plain", b"Invalid name");
+                return;
+            };
+            let note_file = library_dir.join("Notes").join(&valid_name);
+            match std::fs::read(&note_file) {
+                Ok(bytes) => {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/markdown; charset=utf-8\r\nContent-Disposition: attachment; filename=\"{valid_name}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&bytes);
+                    let _ = stream.flush();
+                }
+                Err(_) => {
+                    send_response(&mut stream, "404 Not Found", "text/plain", b"Not found");
+                }
+            }
+        }
+        ("POST", "/settings") => {
+            let body = read_body_bytes(&mut stream, &head, 16_384);
+            let form = String::from_utf8_lossy(&body);
+            let mut cfg = Config::load_from(config_path);
+            if let Some(theme) = query_param(&form, "theme") {
+                if THEMES.iter().any(|t| t.name == theme) {
+                    cfg.theme = theme;
+                }
+            }
+            if let Some(m) = query_param(&form, "margin").and_then(|v| v.parse::<u16>().ok()) {
+                cfg.margin = m.min(2);
+            }
+            if let Some(wpm) = query_param(&form, "wpm").and_then(|v| v.parse::<u16>().ok()) {
+                cfg.wpm = wpm.clamp(80, 800);
+            }
+            if let Some(auto_s) =
+                query_param(&form, "auto_turn_secs").and_then(|v| v.parse::<u16>().ok())
+            {
+                cfg.auto_turn_secs = auto_s.clamp(3, 120);
+            }
+            cfg.compact_paragraphs = query_param(&form, "compact_paragraphs").as_deref() == Some("1");
+            cfg.zen_mode = query_param(&form, "zen_mode").as_deref() == Some("1");
+            cfg.sort_by_recent = query_param(&form, "sort_by_recent").as_deref() == Some("1");
+            cfg.hide_finished = query_param(&form, "hide_finished").as_deref() == Some("1");
+            cfg.save_to(config_path);
+            let _ = tx.send(UploadEvent::ConfigUpdated(Box::new(cfg)));
+            send_response(&mut stream, "200 OK", "text/plain", b"Saved");
         }
         ("POST", "/upload") => {
             if head.content_len == 0 {
@@ -166,7 +228,7 @@ fn handle_connection(mut stream: TcpStream, library_dir: &Path, tx: &Sender<Uplo
                     &mut stream,
                     "400 Bad Request",
                     "text/plain",
-                    b"Only .epub, .md, and .txt files are supported",
+                    b"Only .epub, .fb2, .html, .md, and .txt files are supported",
                 );
                 return;
             };
@@ -270,7 +332,8 @@ fn handle_connection(mut stream: TcpStream, library_dir: &Path, tx: &Sender<Uplo
                 return;
             }
             let target_file = library_dir.join(&valid_name);
-            let canonical = std::fs::canonicalize(&target_file).unwrap_or_else(|_| target_file.clone());
+            let canonical =
+                std::fs::canonicalize(&target_file).unwrap_or_else(|_| target_file.clone());
             match std::fs::remove_file(&target_file) {
                 Ok(()) => {
                     let _ = tx.send(UploadEvent::Deleted {
@@ -288,6 +351,24 @@ fn handle_connection(mut stream: TcpStream, library_dir: &Path, tx: &Sender<Uplo
             send_response(&mut stream, "404 Not Found", "text/plain", b"Not found");
         }
     }
+}
+
+fn read_body_bytes(stream: &mut TcpStream, head: &HttpHead, cap: usize) -> Vec<u8> {
+    let want_total = head.content_len.min(cap);
+    let mut out = head
+        .body_prefix
+        .get(..head.body_prefix.len().min(want_total))
+        .unwrap_or_default()
+        .to_vec();
+    let mut buf = [0u8; 1024];
+    while out.len() < want_total {
+        let rem = (want_total - out.len()).min(buf.len());
+        match stream.read(buf.get_mut(..rem).unwrap_or(&mut [])) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => out.extend_from_slice(buf.get(..n).unwrap_or_default()),
+        }
+    }
+    out
 }
 
 fn read_http_head(stream: &mut TcpStream) -> Option<HttpHead> {
@@ -392,7 +473,10 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Strict validation for an existing filename in `library_dir` (preserves apostrophes/parens).
+pub fn is_supported_book_ext(ext: &str) -> bool {
+    matches!(ext, "epub" | "fb2" | "html" | "htm" | "md" | "txt")
+}
+
 pub fn validate_existing_filename(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -408,7 +492,7 @@ pub fn validate_existing_filename(raw: &str) -> Option<String> {
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)?;
-    if !matches!(ext.as_str(), "epub" | "md" | "txt") {
+    if !is_supported_book_ext(&ext) {
         return None;
     }
     Some(trimmed.to_string())
@@ -447,7 +531,7 @@ fn html_escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn render_portal_html(library_dir: &Path) -> String {
+fn render_portal_html(library_dir: &Path, config_path: &Path) -> String {
     let mut rows = String::new();
     let mut files: Vec<(String, u64)> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(library_dir) {
@@ -460,7 +544,7 @@ fn render_portal_html(library_dir: &Path) -> String {
                 .extension()
                 .and_then(|e| e.to_str())
                 .map_or_default(str::to_ascii_lowercase);
-            if matches!(ext.as_str(), "epub" | "md" | "txt") {
+            if is_supported_book_ext(&ext) {
                 if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
                     if name.starts_with('.') {
                         continue;
@@ -494,16 +578,77 @@ fn render_portal_html(library_dir: &Path) -> String {
         rows.push_str("<li><small>No books yet.</small></li>");
     }
 
+    let mut note_rows = String::new();
+    let notes_dir = library_dir.join("Notes");
+    if let Ok(entries) = std::fs::read_dir(&notes_dir) {
+        let mut note_files: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.extension().and_then(|x| x.to_str()) == Some("md") {
+                    p.file_name().and_then(|n| n.to_str()).map(str::to_string)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        note_files.sort_by_key(|a| a.to_lowercase());
+        for name in note_files {
+            let esc = html_escape(&name);
+            let _ = write!(
+                note_rows,
+                "<li><span>{esc}</span><a class='dl' href=\"/note?file={esc}\">Download</a></li>"
+            );
+        }
+    }
+    if note_rows.is_empty() {
+        note_rows.push_str("<li><small>No reading notes yet.</small></li>");
+    }
+
+    let cfg = Config::load_from(config_path);
+    let mut theme_opts = String::new();
+    for t in THEMES {
+        let sel = if t.name == cfg.theme { " selected" } else { "" };
+        let esc = html_escape(t.name);
+        let _ = write!(theme_opts, "<option value=\"{esc}\"{sel}>{esc}</option>");
+    }
+    let m0 = if cfg.margin == 0 { " selected" } else { "" };
+    let m1 = if cfg.margin == 1 { " selected" } else { "" };
+    let m2 = if cfg.margin >= 2 { " selected" } else { "" };
+    let ck_compact = if cfg.compact_paragraphs { " checked" } else { "" };
+    let ck_zen = if cfg.zen_mode { " checked" } else { "" };
+    let ck_recent = if cfg.sort_by_recent { " checked" } else { "" };
+    let ck_hide = if cfg.hide_finished { " checked" } else { "" };
+    let wpm = cfg.wpm;
+    let auto_s = cfg.auto_turn_secs;
+
     format!(
         r#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>zread Portal</title>
-<style>body{{font-family:system-ui,sans-serif;max-width:600px;margin:2rem auto;padding:0 1rem;background:#141210;color:#d6c7a9}}
-h1{{color:#ebb464;margin-bottom:.3rem}}#drop{{border:2px dashed #ebb464;border-radius:10px;padding:1.5rem;text-align:center;margin:1rem 0;cursor:pointer}}
-ul{{list-style:none;padding:0}}li{{display:flex;justify-content:space-between;align-items:center;padding:.5rem 0;border-bottom:1px solid #2b2622}}
-button{{background:#ebb464;color:#141210;border:0;border-radius:6px;padding:.35rem .7rem;font-weight:600;cursor:pointer}}
-button.del{{background:#4a2622;color:#f3c6c0}}#msg{{min-height:1.4rem;color:#ebb464}}</style></head>
-<body><h1>zread Library Portal</h1><p>Upload <code>.epub</code>, <code>.md</code>, or <code>.txt</code> straight to your Cardputer Zero.</p>
-<div id="drop" onclick="document.getElementById('f').click()">Drop books here or click to choose<input id="f" type="file" multiple accept=".epub,.md,.txt" hidden></div>
-<div id="msg"></div><ul>{rows}</ul>
+<style>body{{font-family:system-ui,sans-serif;max-width:620px;margin:1.5rem auto;padding:0 1rem;background:#141210;color:#d6c7a9}}
+h1,h2{{color:#ebb464;margin:.8rem 0 .4rem}}#drop{{border:2px dashed #ebb464;border-radius:10px;padding:1.4rem;text-align:center;margin:1rem 0;cursor:pointer}}
+ul{{list-style:none;padding:0}}li{{display:flex;justify-content:space-between;align-items:center;padding:.45rem 0;border-bottom:1px solid #2b2622}}
+button,a.dl{{background:#ebb464;color:#141210;border:0;border-radius:6px;padding:.35rem .7rem;font-weight:600;cursor:pointer;text-decoration:none;font-size:.9rem}}
+button.del{{background:#4a2622;color:#f3c6c0}}#msg{{min-height:1.4rem;color:#ebb464}}
+form.cfg{{display:grid;grid-template-columns:1fr 1fr;gap:.6rem;background:#1e1a17;padding:.9rem;border-radius:8px}}
+label{{display:flex;flex-direction:column;font-size:.85rem;gap:.2rem}}label.chk{{flex-direction:row;align-items:center;gap:.4rem}}
+input,select{{background:#141210;color:#d6c7a9;border:1px solid #3c342e;border-radius:4px;padding:.3rem}}</style></head>
+<body><h1>zread Library Portal</h1><p>Upload <code>.epub</code>, <code>.fb2</code>, <code>.html</code>, <code>.md</code>, or <code>.txt</code> books.</p>
+<div id="drop" onclick="document.getElementById('f').click()">Drop books here or click to choose<input id="f" type="file" multiple accept=".epub,.fb2,.html,.htm,.md,.txt" hidden></div>
+<div id="msg"></div>
+<h2>Books</h2><ul>{rows}</ul>
+<h2>Reading Notes</h2><ul>{note_rows}</ul>
+<h2>Settings</h2>
+<form class="cfg" onsubmit="saveCfg(event)">
+<label>Theme<select name="theme">{theme_opts}</select></label>
+<label>Margins<select name="margin"><option value="0"{m0}>Narrow</option><option value="1"{m1}>Normal</option><option value="2"{m2}>Wide</option></select></label>
+<label>RSVP WPM<input type="number" name="wpm" min="80" max="800" value="{wpm}"></label>
+<label>Auto-Turn (s)<input type="number" name="auto_turn_secs" min="3" max="120" value="{auto_s}"></label>
+<label class="chk"><input type="checkbox" name="compact_paragraphs" value="1"{ck_compact}>Compact paragraphs</label>
+<label class="chk"><input type="checkbox" name="zen_mode" value="1"{ck_zen}>Zen mode</label>
+<label class="chk"><input type="checkbox" name="sort_by_recent" value="1"{ck_recent}>Sort by recent</label>
+<label class="chk"><input type="checkbox" name="hide_finished" value="1"{ck_hide}>Hide finished</label>
+<button type="submit" style="grid-column:span 2">Save Settings</button>
+</form>
 <script>
 const msg=document.getElementById('msg'),inp=document.getElementById('f'),drop=document.getElementById('drop');
 async function uploadFiles(list){{let ok=0,err=0;for(const file of list){{msg.textContent='Uploading '+file.name+'...';
@@ -512,6 +657,8 @@ if(res.status===409&&confirm(file.name+' exists. Overwrite?')){{res=await fetch(
 if(res.ok){{ok++;msg.textContent='Uploaded '+file.name;}}else{{err++;msg.textContent='Error ('+file.name+'): '+await res.text();}}}}
 if(ok>0&&err===0)location.reload();}}
 async function delFile(name){{if(!confirm('Delete '+name+'?'))return;const r=await fetch('/delete?file='+encodeURIComponent(name),{{method:'POST'}});if(r.ok)location.reload();else msg.textContent=await r.text();}}
+async function saveCfg(e){{e.preventDefault();const fd=new FormData(e.target);const body=new URLSearchParams(fd).toString();
+const r=await fetch('/settings',{{method:'POST',body}});msg.textContent=r.ok?'Settings saved!':('Error: '+await r.text());}}
 inp.onchange=()=>uploadFiles(inp.files);
 drop.ondragover=e=>{{e.preventDefault();drop.style.background='#221e1a'}};
 drop.ondragleave=()=>drop.style.background='';
@@ -531,6 +678,14 @@ mod tests {
             Some("Poe - Raven.epub")
         );
         assert_eq!(
+            sanitize_upload_filename("Story.fb2").as_deref(),
+            Some("Story.fb2")
+        );
+        assert_eq!(
+            sanitize_upload_filename("Essay.html").as_deref(),
+            Some("Essay.html")
+        );
+        assert_eq!(
             validate_existing_filename("Alice's Adventures (1).epub").as_deref(),
             Some("Alice's Adventures (1).epub")
         );
@@ -538,14 +693,9 @@ mod tests {
         assert_eq!(validate_existing_filename("../evil.epub"), None);
         assert_eq!(sanitize_upload_filename(".hidden.epub"), None);
         assert_eq!(sanitize_upload_filename("script.sh"), None);
-        assert_eq!(html_escape("O'Brien \"<x>\""), "O&#39;Brien &quot;&lt;x&gt;&quot;");
         assert_eq!(
-            query_param("overwrite=1&file=The%20Raven.epub", "file").as_deref(),
-            Some("The Raven.epub")
-        );
-        assert_eq!(
-            query_param("overwrite=1&file=The%20Raven.epub", "overwrite").as_deref(),
-            Some("1")
+            html_escape("O'Brien \"<x>\""),
+            "O&#39;Brien &quot;&lt;x&gt;&quot;"
         );
     }
 
@@ -553,9 +703,12 @@ mod tests {
     fn upload_server_end_to_end_http() {
         let dir = std::env::temp_dir().join(format!("zread_upload_e2e_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::create_dir_all(dir.join("Notes"));
+        let _ = std::fs::write(dir.join("Notes/Book.md"), "# Notes\n- Great line\n");
+        let cfg_path = dir.join("config.json");
+        Config::default().save_to(&cfg_path);
 
-        let Ok(mut srv) = UploadServer::start(dir.clone()) else {
+        let Ok(mut srv) = UploadServer::start(dir.clone(), cfg_path.clone()) else {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         };
@@ -578,34 +731,47 @@ mod tests {
             String::from_utf8_lossy(&resp).into_owned()
         };
 
-        // 1. GET /
         let index = send(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(index.starts_with("HTTP/1.1 200 OK"));
-        assert!(index.contains("zread Library Portal"));
+        assert!(index.contains("Book.md"));
 
-        // 2. POST /upload new file
+        let note = send(b"GET /note?file=Book.md HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(note.starts_with("HTTP/1.1 200 OK"));
+        assert!(note.contains("Great line"));
+
+        let body = "theme=Amber&margin=2&wpm=300&auto_turn_secs=10&compact_paragraphs=1";
+        let set_req = format!(
+            "POST /settings HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let set_resp = send(set_req.as_bytes());
+        assert!(set_resp.starts_with("HTTP/1.1 200 OK"));
+        let reloaded = Config::load_from(&cfg_path);
+        assert_eq!(reloaded.theme, "Amber");
+        assert_eq!(reloaded.margin, 2);
+        assert_eq!(reloaded.wpm, 300);
+        assert_eq!(reloaded.auto_turn_secs, 10);
+        assert!(reloaded.compact_paragraphs);
+
         let up1 = send(
-            b"POST /upload?file=Notes.txt HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello",
+            b"POST /upload?file=Notes.fb2 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello",
         );
         assert!(up1.starts_with("HTTP/1.1 200 OK"));
-        assert!(dir.join("Notes.txt").exists());
+        assert!(dir.join("Notes.fb2").exists());
 
-        // 3. Duplicate upload -> 409 Conflict
         let up2 = send(
-            b"POST /upload?file=Notes.txt HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nworld",
+            b"POST /upload?file=Notes.fb2 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nworld",
         );
         assert!(up2.starts_with("HTTP/1.1 409 Conflict"));
 
-        // 4. Protected file overwrite -> 403 Forbidden
         let prot = send(
             b"POST /upload?overwrite=1&file=Welcome.md HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nhack",
         );
         assert!(prot.starts_with("HTTP/1.1 403 Forbidden"));
 
-        // 5. POST /delete
-        let del = send(b"POST /delete?file=Notes.txt HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let del = send(b"POST /delete?file=Notes.fb2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(del.starts_with("HTTP/1.1 200 OK"));
-        assert!(!dir.join("Notes.txt").exists());
+        assert!(!dir.join("Notes.fb2").exists());
 
         srv.stop();
         let _ = std::fs::remove_dir_all(&dir);

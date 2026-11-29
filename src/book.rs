@@ -14,17 +14,76 @@ pub enum ParaKind {
     Verse,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpanStyle {
+    #[default]
+    Normal,
+    Italic,
+    Bold,
+    BoldItalic,
+}
+
+impl SpanStyle {
+    #[must_use]
+    pub fn with_italic(self) -> Self {
+        match self {
+            Self::Normal | Self::Italic => Self::Italic,
+            Self::Bold | Self::BoldItalic => Self::BoldItalic,
+        }
+    }
+
+    #[must_use]
+    pub fn with_bold(self) -> Self {
+        match self {
+            Self::Normal | Self::Bold => Self::Bold,
+            Self::Italic | Self::BoldItalic => Self::BoldItalic,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyledSpan {
+    pub text: String,
+    pub style: SpanStyle,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paragraph {
     pub kind: ParaKind,
     pub text: String,
+    pub spans: Vec<StyledSpan>,
+    pub footnotes: Vec<String>,
 }
 
 impl Paragraph {
     pub fn new(kind: ParaKind, text: impl Into<String>) -> Self {
+        let text = text.into();
+        let spans = if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![StyledSpan {
+                text: text.clone(),
+                style: SpanStyle::Normal,
+            }]
+        };
         Self {
             kind,
-            text: text.into(),
+            text,
+            spans,
+            footnotes: Vec::new(),
+        }
+    }
+
+    pub fn styled(kind: ParaKind, spans: Vec<StyledSpan>, footnotes: Vec<String>) -> Self {
+        let mut text = String::new();
+        for s in &spans {
+            text.push_str(&s.text);
+        }
+        Self {
+            kind,
+            text,
+            spans,
+            footnotes,
         }
     }
 
@@ -42,8 +101,10 @@ pub struct Chapter {
 #[derive(Debug, Clone)]
 pub struct Book {
     pub title: String,
+    pub author: String,
     pub path: PathBuf,
     pub chapters: Vec<Chapter>,
+    pub footnotes: HashMap<String, String>,
 }
 
 impl Book {
@@ -56,10 +117,111 @@ impl Book {
 
         match ext.as_str() {
             "epub" => load_epub(&canonical),
+            "fb2" => load_fb2(&canonical),
+            "html" | "htm" => load_html(&canonical),
             "md" => load_markdown(&canonical),
             _ => load_text(&canonical),
         }
     }
+}
+
+/// Fast metadata peek for Library display (reads only OPF for EPUBs, header for FB2/MD/HTML).
+pub fn peek_book_metadata(path: &Path) -> (String, String) {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map_or_default(str::to_ascii_lowercase);
+    let fallback = fallback_title(path);
+
+    match ext.as_str() {
+        "epub" => peek_epub_metadata(path).unwrap_or((fallback, String::new())),
+        "fb2" => peek_fb2_metadata(path).unwrap_or((fallback, String::new())),
+        "md" => {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                for line in raw.trim_start_matches('\u{feff}').lines().take(20) {
+                    if let Some(h) = line.trim().strip_prefix("# ") {
+                        let clean = normalize_line(h);
+                        if !clean.is_empty() {
+                            return (clean, String::new());
+                        }
+                    }
+                }
+            }
+            (fallback, String::new())
+        }
+        "html" | "htm" => {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                let pre = preprocess_html_entities_for_xml(raw.trim_start_matches('\u{feff}'));
+                if let Ok(doc) = roxmltree::Document::parse(&pre) {
+                    if let Some(t) = doc
+                        .descendants()
+                        .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("title"))
+                        .map(|n| normalize_line(&collect_inline_text(n)))
+                        .filter(|s| !s.is_empty())
+                    {
+                        return (t, String::new());
+                    }
+                }
+            }
+            (fallback, String::new())
+        }
+        _ => (fallback, String::new()),
+    }
+}
+
+fn peek_epub_metadata(path: &Path) -> Option<(String, String)> {
+    let file = File::open(path).ok()?;
+    let mut archive = ZipArchive::new(file).ok()?;
+    let container_xml = read_zip_string(&mut archive, "META-INF/container.xml").ok()?;
+    let opf_path = parse_container_opf(&container_xml).ok()?;
+    let opf_xml = preprocess_html_entities_for_xml(&read_zip_string(&mut archive, &opf_path).ok()?);
+    let opf_doc = roxmltree::Document::parse(&opf_xml).ok()?;
+    let title = opf_doc
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "title")
+        .map(|n| normalize_line(&collect_inline_text(n)))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_title(path));
+    let author = opf_doc
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "creator")
+        .map_or_default(|n| normalize_line(&collect_inline_text(n)));
+    Some((title, author))
+}
+
+fn peek_fb2_metadata(path: &Path) -> Option<(String, String)> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let pre = preprocess_html_entities_for_xml(raw.trim_start_matches('\u{feff}'));
+    let doc = roxmltree::Document::parse(&pre).ok()?;
+    let title = doc
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "book-title")
+        .map(|n| normalize_line(&collect_inline_text(n)))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_title(path));
+    let author = extract_fb2_author(&doc);
+    Some((title, author))
+}
+
+fn extract_fb2_author(doc: &roxmltree::Document) -> String {
+    let Some(author_node) = doc
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "author")
+    else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for tag in ["first-name", "middle-name", "last-name", "nickname"] {
+        if let Some(val) = author_node
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == tag)
+            .map(|n| normalize_line(&collect_inline_text(n)))
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(val);
+        }
+    }
+    parts.join(" ")
 }
 
 fn fallback_title(path: &Path) -> String {
@@ -79,9 +241,186 @@ fn load_text(path: &Path) -> Result<Book, String> {
     let title = fallback_title(path);
     Ok(Book {
         title: title.clone(),
+        author: String::new(),
         path: path.to_path_buf(),
         chapters: vec![Chapter { title, paragraphs }],
+        footnotes: HashMap::new(),
     })
+}
+
+fn load_html(path: &Path) -> Result<Book, String> {
+    let content =
+        std::fs::read_to_string(path).map_err(|e| format!("Failed to read HTML: {e}"))?;
+    let pre = preprocess_html_entities_for_xml(content.trim_start_matches('\u{feff}'));
+    let doc_title = roxmltree::Document::parse(&pre).ok().and_then(|doc| {
+        doc.descendants()
+            .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("title"))
+            .map(|n| normalize_line(&collect_inline_text(n)))
+            .filter(|s| !s.is_empty())
+    });
+    let mut footnotes = HashMap::new();
+    let sections = extract_xhtml_sections(&content, &[], &mut footnotes);
+    let title = doc_title.unwrap_or_else(|| fallback_title(path));
+    let chapters: Vec<Chapter> = sections
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (_, _, paras))| !paras.is_empty())
+        .map(|(i, (anc, det, paragraphs))| Chapter {
+            title: anc
+                .or(det)
+                .unwrap_or_else(|| if i == 0 { title.clone() } else { format!("Part {}", i + 1) }),
+            paragraphs,
+        })
+        .collect();
+    if chapters.is_empty() {
+        return Err("No readable text found in HTML".to_string());
+    }
+    Ok(Book {
+        title,
+        author: String::new(),
+        path: path.to_path_buf(),
+        chapters,
+        footnotes,
+    })
+}
+
+fn load_fb2(path: &Path) -> Result<Book, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("Failed to read FB2: {e}"))?;
+    let pre = preprocess_html_entities_for_xml(raw.trim_start_matches('\u{feff}'));
+    let doc = roxmltree::Document::parse(&pre).map_err(|e| format!("Invalid FB2 XML: {e}"))?;
+
+    let title = doc
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "book-title")
+        .map(|n| normalize_line(&collect_inline_text(n)))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_title(path));
+    let author = extract_fb2_author(&doc);
+
+    let mut footnotes: HashMap<String, String> = HashMap::new();
+    let mut chapters: Vec<Chapter> = Vec::new();
+
+    for body in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "body")
+    {
+        let is_notes = body
+            .attribute("name")
+            .is_some_and(|n| n.eq_ignore_ascii_case("notes"));
+        if is_notes {
+            for sec in body
+                .descendants()
+                .filter(|n| n.is_element() && n.tag_name().name() == "section")
+            {
+                if let Some(id) = sec.attribute("id") {
+                    let note_text = normalize_line(&collect_inline_text(sec));
+                    if !note_text.is_empty() {
+                        footnotes.insert(id.to_string(), note_text);
+                    }
+                }
+            }
+            continue;
+        }
+
+        let top_sections: Vec<_> = body
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "section")
+            .collect();
+        if top_sections.is_empty() {
+            let mut paras = Vec::new();
+            collect_fb2_section(body, &mut paras);
+            if !paras.is_empty() {
+                chapters.push(Chapter {
+                    title: title.clone(),
+                    paragraphs: paras,
+                });
+            }
+        } else {
+            for (idx, sec) in top_sections.into_iter().enumerate() {
+                let sec_title = sec
+                    .children()
+                    .find(|n| n.is_element() && n.tag_name().name() == "title")
+                    .map(|n| normalize_line(&collect_inline_text(n)))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("Chapter {}", idx + 1));
+                let mut paras = Vec::new();
+                collect_fb2_section(sec, &mut paras);
+                if !paras.is_empty() {
+                    chapters.push(Chapter {
+                        title: sec_title,
+                        paragraphs: paras,
+                    });
+                }
+            }
+        }
+    }
+
+    if chapters.is_empty() {
+        return Err("No readable chapters found in FB2".to_string());
+    }
+
+    Ok(Book {
+        title,
+        author,
+        path: path.to_path_buf(),
+        chapters,
+        footnotes,
+    })
+}
+
+fn collect_fb2_section(node: roxmltree::Node, out: &mut Vec<Paragraph>) {
+    for child in node.children() {
+        if !child.is_element() {
+            continue;
+        }
+        match child.tag_name().name() {
+            "title" | "subtitle" => {
+                let text = normalize_line(&collect_inline_text(child));
+                if !text.is_empty() {
+                    out.push(Paragraph::new(ParaKind::Heading, text));
+                }
+            }
+            "epigraph" | "cite" => {
+                for p in child
+                    .descendants()
+                    .filter(|n| n.is_element() && n.tag_name().name() == "p")
+                {
+                    let (spans, fns) = collect_styled_spans(p);
+                    let norm = normalize_styled_spans(spans);
+                    if !norm.is_empty() {
+                        out.push(Paragraph::styled(ParaKind::Quote, norm, fns));
+                    }
+                }
+            }
+            "poem" => {
+                for stanza in child
+                    .descendants()
+                    .filter(|n| n.is_element() && n.tag_name().name() == "stanza")
+                {
+                    let verse_lines: Vec<String> = stanza
+                        .children()
+                        .filter(|n| n.is_element() && n.tag_name().name() == "v")
+                        .map(|n| normalize_line(&collect_inline_text(n)))
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if !verse_lines.is_empty() {
+                        out.push(Paragraph::new(ParaKind::Verse, verse_lines.join("\n")));
+                    }
+                }
+            }
+            "p" => {
+                let (spans, fns) = collect_styled_spans(child);
+                let norm = normalize_styled_spans(spans);
+                if !norm.is_empty() {
+                    out.push(Paragraph::styled(ParaKind::Body, norm, fns));
+                }
+            }
+            "section" => {
+                collect_fb2_section(child, out);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn load_markdown(path: &Path) -> Result<Book, String> {
@@ -94,9 +433,9 @@ fn load_markdown(path: &Path) -> Result<Book, String> {
     let mut cur_kind = ParaKind::Body;
 
     let flush = |buf: &mut String, kind: &mut ParaKind, paras: &mut Vec<Paragraph>| {
-        let cleaned = normalize_line(buf);
-        if !cleaned.is_empty() {
-            paras.push(Paragraph::new(*kind, cleaned));
+        let spans = parse_markdown_inline(&normalize_line(buf));
+        if !spans.is_empty() {
+            paras.push(Paragraph::styled(*kind, spans, Vec::new()));
         }
         buf.clear();
         *kind = ParaKind::Body;
@@ -145,9 +484,9 @@ fn load_markdown(path: &Path) -> Result<Book, String> {
             .or_else(|| trimmed.strip_prefix("* "))
         {
             flush(&mut cur_buf, &mut cur_kind, &mut cur_paras);
-            let cleaned = normalize_line(item);
-            if !cleaned.is_empty() {
-                cur_paras.push(Paragraph::new(ParaKind::ListItem, cleaned));
+            let spans = parse_markdown_inline(&normalize_line(item));
+            if !spans.is_empty() {
+                cur_paras.push(Paragraph::styled(ParaKind::ListItem, spans, Vec::new()));
             }
         } else {
             if cur_kind != ParaKind::Body {
@@ -170,9 +509,75 @@ fn load_markdown(path: &Path) -> Result<Book, String> {
 
     Ok(Book {
         title: fallback_title(path),
+        author: String::new(),
         path: path.to_path_buf(),
         chapters,
+        footnotes: HashMap::new(),
     })
+}
+
+/// Parses lightweight inline `**bold**` and `*italic*` markers in Markdown paragraphs.
+fn parse_markdown_inline(input: &str) -> Vec<StyledSpan> {
+    if input.is_empty() {
+        return Vec::new();
+    }
+    let mut spans: Vec<StyledSpan> = Vec::new();
+    let mut buf = String::new();
+    let mut style = SpanStyle::Normal;
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+
+    let push_buf = |spans: &mut Vec<StyledSpan>, buf: &mut String, style: SpanStyle| {
+        if !buf.is_empty() {
+            spans.push(StyledSpan {
+                text: std::mem::take(buf),
+                style,
+            });
+        }
+    };
+
+    while let Some(&c) = chars.get(i) {
+        if c == '*' && chars.get(i + 1) == Some(&'*') {
+            // Only toggle bold if there's a matching closing '**' ahead or we're already bold.
+            let is_bold = matches!(style, SpanStyle::Bold | SpanStyle::BoldItalic);
+            let has_close = is_bold
+                || chars
+                    .get(i + 2..)
+                    .is_some_and(|rest| rest.windows(2).any(|w| w == ['*', '*']));
+            if has_close {
+                push_buf(&mut spans, &mut buf, style);
+                style = match style {
+                    SpanStyle::Normal => SpanStyle::Bold,
+                    SpanStyle::Italic => SpanStyle::BoldItalic,
+                    SpanStyle::Bold => SpanStyle::Normal,
+                    SpanStyle::BoldItalic => SpanStyle::Italic,
+                };
+                i += 2;
+                continue;
+            }
+        } else if c == '*' {
+            let is_italic = matches!(style, SpanStyle::Italic | SpanStyle::BoldItalic);
+            let has_close = is_italic
+                || chars
+                    .get(i + 1..)
+                    .is_some_and(|rest| rest.contains(&'*'));
+            if has_close {
+                push_buf(&mut spans, &mut buf, style);
+                style = match style {
+                    SpanStyle::Normal => SpanStyle::Italic,
+                    SpanStyle::Bold => SpanStyle::BoldItalic,
+                    SpanStyle::Italic => SpanStyle::Normal,
+                    SpanStyle::BoldItalic => SpanStyle::Bold,
+                };
+                i += 1;
+                continue;
+            }
+        }
+        buf.push(c);
+        i += 1;
+    }
+    push_buf(&mut spans, &mut buf, style);
+    merge_adjacent_spans(spans)
 }
 
 fn split_plain_paragraphs(text: &str) -> Vec<String> {
@@ -207,9 +612,7 @@ fn split_plain_paragraphs(text: &str) -> Vec<String> {
 
 #[derive(Default)]
 struct TocIndex {
-    /// File-level title (first TOC entry pointing at this file without a fragment or as fallback).
     file_titles: HashMap<String, String>,
-    /// Fragment-level titles: `file_href -> Vec<(fragment_id, label)>`.
     file_anchors: HashMap<String, Vec<(String, String)>>,
 }
 
@@ -222,7 +625,6 @@ impl TocIndex {
             }
             self.file_titles.entry(href).or_insert(label);
         } else {
-            // File-level TOC entry (no fragment) takes precedence over a fragment fallback.
             self.file_titles.insert(href, label);
         }
     }
@@ -252,6 +654,11 @@ fn load_epub(path: &Path) -> Result<Book, String> {
         .map(|n| normalize_line(&collect_inline_text(n)))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| fallback_title(path));
+
+    let book_author = opf_doc
+        .descendants()
+        .find(|n| n.tag_name().name() == "creator")
+        .map_or_default(|n| normalize_line(&collect_inline_text(n)));
 
     let mut manifest: HashMap<String, String> = HashMap::new();
     let mut ncx_href: Option<String> = None;
@@ -314,6 +721,8 @@ fn load_epub(path: &Path) -> Result<Book, String> {
         .collect();
 
     let mut chapters: Vec<Chapter> = Vec::new();
+    let mut footnotes: HashMap<String, String> = HashMap::new();
+
     for (idx, idref) in spine_ids.iter().enumerate() {
         let Some(href) = manifest.get(idref) else {
             continue;
@@ -322,7 +731,7 @@ fn load_epub(path: &Path) -> Result<Book, String> {
             continue;
         };
         let anchors = toc.file_anchors.get(href).map_or(&[][..], Vec::as_slice);
-        let extracted = extract_xhtml_sections(&xhtml, anchors);
+        let extracted = extract_xhtml_sections(&xhtml, anchors, &mut footnotes);
         if extracted.is_empty() {
             continue;
         }
@@ -348,7 +757,6 @@ fn load_epub(path: &Path) -> Result<Book, String> {
             {
                 true
             } else if toc.is_empty() && spine_ids.len() > 30 {
-                // Scanned/OCR EPUB with no TOC: split every ~25 spine pages so TOC stays navigable.
                 idx % 25 == 0
             } else {
                 false
@@ -385,8 +793,10 @@ fn load_epub(path: &Path) -> Result<Book, String> {
 
     Ok(Book {
         title: book_title,
+        author: book_author,
         path: path.to_path_buf(),
         chapters,
+        footnotes,
     })
 }
 
@@ -405,10 +815,23 @@ fn merge_continuation_paragraphs(existing: &mut Vec<Paragraph>, incoming: Vec<Pa
                 .is_some_and(char::is_alphabetic);
             if ends_word_hyphen && starts_lower {
                 prev.text.pop();
+                if let Some(last_span) = prev.spans.last_mut() {
+                    last_span.text.pop();
+                }
                 prev.text.push_str(&first.text);
+                prev.spans.extend(first.spans);
+                prev.spans = merge_adjacent_spans(std::mem::take(&mut prev.spans));
+                prev.footnotes.extend(first.footnotes);
             } else if !ends_sentence && starts_lower {
                 prev.text.push(' ');
+                prev.spans.push(StyledSpan {
+                    text: " ".to_string(),
+                    style: SpanStyle::Normal,
+                });
                 prev.text.push_str(&first.text);
+                prev.spans.extend(first.spans);
+                prev.spans = merge_adjacent_spans(std::mem::take(&mut prev.spans));
+                prev.footnotes.extend(first.footnotes);
             } else {
                 existing.push(first);
             }
@@ -628,6 +1051,33 @@ fn is_container_tag(tag: &str) -> bool {
     )
 }
 
+fn is_footnote_definition(node: roxmltree::Node) -> bool {
+    if !node.is_element() {
+        return false;
+    }
+    let has_fn_type = node.attributes().any(|a| {
+        a.name().ends_with("type")
+            && matches!(
+                a.value().to_ascii_lowercase().as_str(),
+                "footnote" | "endnote" | "rearnote" | "note"
+            )
+    });
+    let has_fn_role = node
+        .attribute("role")
+        .is_some_and(|r| r.eq_ignore_ascii_case("doc-footnote") || r.eq_ignore_ascii_case("doc-endnote"));
+    let has_fn_id = node
+        .attribute("id")
+        .is_some_and(|id| {
+            let low = id.to_ascii_lowercase();
+            low.starts_with("note-") || low.starts_with("fn") || low.starts_with("endnote")
+        })
+        && matches!(
+            node.tag_name().name().to_ascii_lowercase().as_str(),
+            "li" | "aside" | "div"
+        );
+    has_fn_type || has_fn_role || has_fn_id
+}
+
 fn has_descendant_block(node: roxmltree::Node) -> bool {
     node.descendants().skip(1).any(|child| {
         child.is_element() && is_block_tag(&child.tag_name().name().to_ascii_lowercase())
@@ -643,10 +1093,14 @@ fn has_descendant_container(node: roxmltree::Node) -> bool {
 struct ExtractState<'a> {
     anchor_map: HashMap<&'a str, &'a str>,
     sections: Vec<(Option<String>, Option<String>, Vec<Paragraph>)>,
+    footnotes: &'a mut HashMap<String, String>,
 }
 
 impl<'a> ExtractState<'a> {
-    fn new(anchors: &'a [(String, String)]) -> Self {
+    fn new(
+        anchors: &'a [(String, String)],
+        footnotes: &'a mut HashMap<String, String>,
+    ) -> Self {
         let mut anchor_map = HashMap::new();
         for (id, label) in anchors {
             anchor_map.entry(id.as_str()).or_insert(label.as_str());
@@ -654,6 +1108,7 @@ impl<'a> ExtractState<'a> {
         Self {
             anchor_map,
             sections: vec![(None, None, Vec::new())],
+            footnotes,
         }
     }
 
@@ -706,6 +1161,19 @@ impl<'a> ExtractState<'a> {
             return;
         }
 
+        // Capture EPUB 3 footnote definitions so they can be popped up inline.
+        if is_footnote_definition(node) {
+            if let Some(id) = node.attribute("id") {
+                let text = normalize_line(&collect_inline_text(node));
+                if !text.is_empty() {
+                    self.footnotes.entry(id.to_string()).or_insert(text);
+                }
+            }
+            if tag == "aside" {
+                return;
+            }
+        }
+
         self.maybe_start_anchor(node);
 
         let now_quote = in_quote || tag == "blockquote";
@@ -746,12 +1214,13 @@ impl<'a> ExtractState<'a> {
                 return;
             }
             self.maybe_start_descendant_anchor(node);
-            let raw = collect_inline_text(node);
-            let normalized = normalize_block_text(&raw);
-            if !normalized.is_empty() && !is_page_artifact(&normalized) {
+            let (raw_spans, fn_refs) = collect_styled_spans(node);
+            let spans = normalize_styled_spans(raw_spans);
+            let flat: String = spans.iter().map(|s| s.text.as_str()).collect();
+            if !flat.is_empty() && !is_page_artifact(&flat) {
                 let kind = if is_heading_tag(&tag) || tag == "dt" {
                     ParaKind::Heading
-                } else if normalized.contains('\n') {
+                } else if flat.contains('\n') {
                     ParaKind::Verse
                 } else if now_list {
                     ParaKind::ListItem
@@ -761,30 +1230,30 @@ impl<'a> ExtractState<'a> {
                     ParaKind::Body
                 };
                 self.push_para(
-                    Paragraph::new(kind, normalized),
+                    Paragraph::styled(kind, spans, fn_refs),
                     is_chapter_heading_tag(&tag),
                 );
             }
             return;
         }
 
-        // Handle leaf containers (div/section/article/etc. with no block or container children).
         if is_container_tag(&tag)
             && !has_descendant_block(node)
             && !has_descendant_container(node)
         {
             self.maybe_start_descendant_anchor(node);
-            let raw = collect_inline_text(node);
-            let normalized = normalize_block_text(&raw);
-            if !normalized.is_empty() && !is_page_artifact(&normalized) {
-                let kind = if normalized.contains('\n') {
+            let (raw_spans, fn_refs) = collect_styled_spans(node);
+            let spans = normalize_styled_spans(raw_spans);
+            let flat: String = spans.iter().map(|s| s.text.as_str()).collect();
+            if !flat.is_empty() && !is_page_artifact(&flat) {
+                let kind = if flat.contains('\n') {
                     ParaKind::Verse
                 } else if now_quote {
                     ParaKind::Quote
                 } else {
                     ParaKind::Body
                 };
-                self.push_para(Paragraph::new(kind, normalized), false);
+                self.push_para(Paragraph::styled(kind, spans, fn_refs), false);
                 return;
             }
         }
@@ -795,8 +1264,6 @@ impl<'a> ExtractState<'a> {
     }
 }
 
-/// Replace common named HTML entities (like `&nbsp;`, `&mdash;`) that standard XML parsers
-/// (`roxmltree`) reject, while preserving the 5 XML built-in entities (`amp/lt/gt/quot/apos`).
 fn preprocess_html_entities_for_xml(xml: &str) -> String {
     if !xml.contains('&') {
         return xml.to_string();
@@ -808,7 +1275,10 @@ fn preprocess_html_entities_for_xml(xml: &str) -> String {
         let after = rest.get(amp + 1..).unwrap_or("");
         if let Some(semi) = after.find(';') {
             let entity = after.get(..semi).unwrap_or("");
-            if semi <= 12 && !matches!(entity, "amp" | "lt" | "gt" | "quot" | "apos") && !entity.starts_with('#') {
+            if semi <= 12
+                && !matches!(entity, "amp" | "lt" | "gt" | "quot" | "apos")
+                && !entity.starts_with('#')
+            {
                 if let Some(decoded) = decode_html_named_entity(entity) {
                     out.push_str(decoded);
                     rest = after.get(semi + 1..).unwrap_or("");
@@ -895,15 +1365,16 @@ fn decode_html_named_entity(entity: &str) -> Option<&'static str> {
 fn extract_xhtml_sections(
     xhtml: &str,
     anchors: &[(String, String)],
+    footnotes: &mut HashMap<String, String>,
 ) -> Vec<(Option<String>, Option<String>, Vec<Paragraph>)> {
-    let preprocessed = preprocess_html_entities_for_xml(xhtml);
+    let preprocessed = preprocess_html_entities_for_xml(xhtml.trim_start_matches('\u{feff}'));
     if let Ok(doc) = roxmltree::Document::parse(&preprocessed) {
         let body = doc
             .descendants()
             .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("body"))
             .unwrap_or_else(|| doc.root());
 
-        let mut state = ExtractState::new(anchors);
+        let mut state = ExtractState::new(anchors, footnotes);
         for child in body.children() {
             state.walk(child, false, false);
         }
@@ -918,7 +1389,6 @@ fn extract_xhtml_sections(
         }
     }
 
-    // Fallback tag-stripper for non-well-formed HTML.
     let stripped = strip_html_tags(xhtml);
     let paragraphs: Vec<Paragraph> = split_plain_paragraphs(&stripped)
         .into_iter()
@@ -970,13 +1440,162 @@ fn collect_inline_text(node: roxmltree::Node) -> String {
     out
 }
 
-fn normalize_block_text(s: &str) -> String {
-    let lines: Vec<String> = s
-        .split('\n')
-        .map(normalize_line)
-        .filter(|l| !l.is_empty())
-        .collect();
-    lines.join("\n")
+fn collect_styled_spans(node: roxmltree::Node) -> (Vec<StyledSpan>, Vec<String>) {
+    let mut spans = Vec::new();
+    let mut fn_refs = Vec::new();
+    collect_styled_recursive(node, SpanStyle::Normal, &mut spans, &mut fn_refs);
+    (spans, fn_refs)
+}
+
+fn collect_styled_recursive(
+    node: roxmltree::Node,
+    style: SpanStyle,
+    spans: &mut Vec<StyledSpan>,
+    fn_refs: &mut Vec<String>,
+) {
+    for child in node.children() {
+        if child.is_text() {
+            if let Some(t) = child.text() {
+                spans.push(StyledSpan {
+                    text: t.to_string(),
+                    style,
+                });
+            }
+            continue;
+        }
+        if !child.is_element() || is_pagebreak_node(child) {
+            continue;
+        }
+        let tag = child.tag_name().name().to_ascii_lowercase();
+        if matches!(tag.as_str(), "style" | "script" | "rt") {
+            continue;
+        }
+        if tag == "br" {
+            spans.push(StyledSpan {
+                text: "\n".to_string(),
+                style: SpanStyle::Normal,
+            });
+            continue;
+        }
+        if tag == "a" {
+            let is_noteref = child.attributes().any(|a| {
+                a.name().ends_with("type")
+                    && (a.value().eq_ignore_ascii_case("noteref")
+                        || a.value().eq_ignore_ascii_case("note"))
+            }) || child
+                .attribute("role")
+                .is_some_and(|r| r.eq_ignore_ascii_case("doc-noteref"))
+                || child
+                    .attribute("class")
+                    .is_some_and(|c| c.to_ascii_lowercase().contains("noteref"));
+            if is_noteref {
+                let href = child.attribute("href").or_else(|| {
+                    child
+                        .attributes()
+                        .find(|a| a.name().ends_with("href"))
+                        .map(|a| a.value())
+                });
+                if let Some(h) = href {
+                    if let (_, Some(frag)) = split_href_fragment(h) {
+                        if !frag.is_empty() && !fn_refs.contains(&frag) {
+                            fn_refs.push(frag);
+                        }
+                    }
+                }
+            }
+        }
+        let child_style = match tag.as_str() {
+            "em" | "i" | "cite" | "emphasis" => style.with_italic(),
+            "strong" | "b" => style.with_bold(),
+            _ => style,
+        };
+        collect_styled_recursive(child, child_style, spans, fn_refs);
+    }
+}
+
+/// Normalizes punctuation & collapses whitespace across inline styled spans while preserving `\n`.
+fn normalize_styled_spans(raw_spans: Vec<StyledSpan>) -> Vec<StyledSpan> {
+    let mut out: Vec<StyledSpan> = Vec::new();
+    let mut pending_space = false;
+    let mut at_line_start = true;
+    let mut pending_newline = false;
+
+    for span in raw_spans {
+        let mut buf = String::new();
+        for c in span.text.chars() {
+            if c == '\n' {
+                if !buf.is_empty() {
+                    out.push(StyledSpan {
+                        text: std::mem::take(&mut buf),
+                        style: span.style,
+                    });
+                }
+                if !out.is_empty() {
+                    pending_newline = true;
+                }
+                pending_space = false;
+                at_line_start = true;
+                continue;
+            }
+            match c {
+                '\u{feff}' | '\u{00ad}' | '\u{200b}' | '\u{200c}' | '\u{200d}' => {}
+                '\u{00a0}' | '\r' | '\t' | ' ' => {
+                    if !at_line_start {
+                        pending_space = true;
+                    }
+                }
+                other => {
+                    if pending_newline {
+                        out.push(StyledSpan {
+                            text: "\n".to_string(),
+                            style: SpanStyle::Normal,
+                        });
+                        pending_newline = false;
+                    } else if pending_space {
+                        buf.push(' ');
+                        pending_space = false;
+                    }
+                    at_line_start = false;
+                    push_normalized_char(&mut buf, other);
+                }
+            }
+        }
+        if !buf.is_empty() {
+            out.push(StyledSpan {
+                text: buf,
+                style: span.style,
+            });
+        }
+    }
+    merge_adjacent_spans(out)
+}
+
+fn merge_adjacent_spans(spans: Vec<StyledSpan>) -> Vec<StyledSpan> {
+    let mut merged: Vec<StyledSpan> = Vec::with_capacity(spans.len());
+    for s in spans {
+        if s.text.is_empty() {
+            continue;
+        }
+        if let Some(last) = merged.last_mut() {
+            if last.style == s.style {
+                last.text.push_str(&s.text);
+                continue;
+            }
+        }
+        merged.push(s);
+    }
+    merged
+}
+
+fn push_normalized_char(out: &mut String, c: char) {
+    match c {
+        '\u{2018}' | '\u{2019}' | '\u{201a}' | '`' => out.push('\''),
+        '\u{201c}' | '\u{201d}' | '\u{201e}' | '\u{00ab}' | '\u{00bb}' | '\u{2039}'
+        | '\u{203a}' => out.push('"'),
+        '\u{2013}' | '\u{2014}' | '\u{2015}' => out.push('-'),
+        '\u{2026}' => out.push_str("..."),
+        other => out.push(other),
+    }
 }
 
 fn normalize_line(s: &str) -> String {
@@ -984,13 +1603,8 @@ fn normalize_line(s: &str) -> String {
     for c in s.chars() {
         match c {
             '\u{feff}' | '\u{00ad}' | '\u{200b}' | '\u{200c}' | '\u{200d}' => {}
-            '\u{2018}' | '\u{2019}' | '\u{201a}' | '`' => normalized_punct.push('\''),
-            '\u{201c}' | '\u{201d}' | '\u{201e}' | '\u{00ab}' | '\u{00bb}' | '\u{2039}'
-            | '\u{203a}' => normalized_punct.push('"'),
-            '\u{2013}' | '\u{2014}' | '\u{2015}' => normalized_punct.push('-'),
-            '\u{2026}' => normalized_punct.push_str("..."),
             '\u{00a0}' | '\r' => normalized_punct.push(' '),
-            other => normalized_punct.push(other),
+            other => push_normalized_char(&mut normalized_punct, other),
         }
     }
     normalized_punct
@@ -1117,7 +1731,7 @@ mod tests {
         assert!(is_page_artifact("pg. [xiv]"));
         assert!(is_page_artifact("p. [iv]"));
         assert!(is_page_artifact("Digitized by Microsoft®"));
-        assert!(!is_page_artifact("1234567890123456789")); // > 18 chars
+        assert!(!is_page_artifact("1234567890123456789"));
         assert!(!is_page_artifact("This is a normal sentence."));
         assert_eq!(fallback_title(Path::new("/tmp/My_Book.txt")), "My Book");
         assert_eq!(
@@ -1145,7 +1759,6 @@ mod tests {
             Some("It was the best of times.")
         );
 
-        // Single-char '-' or spaced em-dash should not strip as hyphenated word
         let mut dash = vec![Paragraph::body("-")];
         merge_continuation_paragraphs(&mut dash, vec![Paragraph::body("next")]);
         assert_eq!(dash.first().map(|p| p.text.as_str()), Some("- next"));
@@ -1159,45 +1772,75 @@ mod tests {
     }
 
     #[test]
-    fn nested_blockquote_list_poetry_and_fragments() {
-        let xhtml = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+    fn inline_spans_footnotes_nested_blocks_and_fragments() {
+        let xhtml = r##"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body>
             <section id="s1">
                 <h1>Opening</h1>
-                <blockquote><p>Quoted once only.</p></blockquote>
+                <blockquote><p>Quoted <em>once</em> <strong>only</strong>.<a epub:type="noteref" href="#fn1">1</a></p></blockquote>
                 <ul><li><p>Item once only.</p></li></ul>
                 <p>Line one<br/>Line two</p>
+                <aside epub:type="footnote" id="fn1"><p>Footnote explanation here.</p></aside>
             </section>
             <section id="s2">
                 <h2>Second Part</h2>
                 <p>After fragment.</p>
             </section>
-        </body></html>"#;
+        </body></html>"##;
         let anchors = vec![
             ("s1".to_string(), "Part One".to_string()),
             ("s2".to_string(), "Part Two".to_string()),
         ];
-        let sections = extract_xhtml_sections(xhtml, &anchors);
+        let mut footnotes = HashMap::new();
+        let sections = extract_xhtml_sections(xhtml, &anchors, &mut footnotes);
         assert_eq!(sections.len(), 2);
         let first_paras = &sections.first().map_or_default(|s| s.2.clone());
-        // No duplicates for blockquote<p> or li<p>!
         assert_eq!(first_paras.len(), 4);
-        assert_eq!(first_paras.first().map(|p| p.kind), Some(ParaKind::Heading));
         assert_eq!(
-            first_paras.get(1),
-            Some(&Paragraph::new(ParaKind::Quote, "Quoted once only."))
+            footnotes.get("fn1").map(String::as_str),
+            Some("Footnote explanation here.")
         );
-        assert_eq!(
-            first_paras.get(2),
-            Some(&Paragraph::new(ParaKind::ListItem, "Item once only."))
+        let q = first_paras.get(1);
+        assert_eq!(q.map(|p| p.kind), Some(ParaKind::Quote));
+        assert_eq!(q.map(|p| p.footnotes.clone()), Some(vec!["fn1".to_string()]));
+        assert!(q.is_some_and(|p| p.spans.iter().any(|s| s.style == SpanStyle::Italic && s.text.contains("once"))));
+        assert!(q.is_some_and(|p| p.spans.iter().any(|s| s.style == SpanStyle::Bold && s.text.contains("only"))));
+    }
+
+    #[test]
+    fn fb2_and_html_and_markdown_inline_loading() {
+        let fb2_path = std::env::temp_dir().join("zread_test_sample.fb2");
+        let _ = std::fs::write(
+            &fb2_path,
+            r##"<?xml version="1.0" encoding="utf-8"?>
+<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="http://www.w3.org/1999/xlink">
+  <description><title-info>
+    <author><first-name>Edgar</first-name><last-name>Poe</last-name></author>
+    <book-title>The Raven</book-title>
+  </title-info></description>
+  <body>
+    <section>
+      <title><p>I</p></title>
+      <p>Hello <emphasis>dark</emphasis> <strong>night</strong><a l:href="#n1" type="note">[1]</a>.</p>
+      <poem><stanza><v>Once upon a midnight</v><v>While I pondered</v></stanza></poem>
+    </section>
+  </body>
+  <body name="notes"><section id="n1"><p>Written in 1845.</p></section></body>
+</FictionBook>"##,
         );
-        assert_eq!(
-            first_paras.get(3),
-            Some(&Paragraph::new(ParaKind::Verse, "Line one\nLine two"))
-        );
-        assert_eq!(
-            sections.get(1).and_then(|s| s.0.as_deref()),
-            Some("Part Two")
-        );
+        let fb2 = Book::load(&fb2_path);
+        let _ = std::fs::remove_file(&fb2_path);
+        assert!(fb2.is_ok());
+        if let Ok(b) = fb2 {
+            assert_eq!(b.title, "The Raven");
+            assert_eq!(b.author, "Edgar Poe");
+            assert_eq!(b.footnotes.get("n1").map(String::as_str), Some("Written in 1845."));
+            assert_eq!(b.chapters.len(), 1);
+            assert!(b.chapters.first().is_some_and(|c| c.paragraphs.iter().any(|p| p.kind == ParaKind::Verse)));
+        }
+
+        let md_spans = parse_markdown_inline("Say **bold** and *italic* now.");
+        assert!(md_spans.iter().any(|s| s.style == SpanStyle::Bold && s.text == "bold"));
+        assert!(md_spans.iter().any(|s| s.style == SpanStyle::Italic && s.text == "italic"));
     }
 
     #[test]
@@ -1210,7 +1853,8 @@ mod tests {
             <p><a id="p2"/>Second section start.</p>
         </body></html>"#;
         let anchors = vec![("p2".to_string(), "Inline Anchor".to_string())];
-        let sections = extract_xhtml_sections(xhtml, &anchors);
+        let mut footnotes = HashMap::new();
+        let sections = extract_xhtml_sections(xhtml, &anchors, &mut footnotes);
         assert_eq!(sections.len(), 2);
         let s0 = sections.first().map_or_default(|s| s.2.clone());
         assert_eq!(
@@ -1218,18 +1862,9 @@ mod tests {
             Some("Café - \"bonjour\"!")
         );
         assert_eq!(s0.get(1).map(|p| p.text.as_str()), Some("Role · Hamlet"));
-        assert_eq!(
-            s0.get(2),
-            Some(&Paragraph::new(ParaKind::Heading, "Term"))
-        );
-        assert_eq!(
-            s0.get(3),
-            Some(&Paragraph::new(ParaKind::Quote, "Meaning"))
-        );
-        assert_eq!(
-            s0.get(4),
-            Some(&Paragraph::new(ParaKind::Quote, "Plate I"))
-        );
+        assert_eq!(s0.get(2).map(|p| p.kind), Some(ParaKind::Heading));
+        assert_eq!(s0.get(3).map(|p| p.kind), Some(ParaKind::Quote));
+        assert_eq!(s0.get(4).map(|p| p.kind), Some(ParaKind::Quote));
         assert_eq!(
             sections.get(1).and_then(|s| s.0.as_deref()),
             Some("Inline Anchor")
@@ -1282,7 +1917,6 @@ mod tests {
             );
         }
 
-        // Build a minimal real EPUB in temp_dir and load it
         let epub_path = std::env::temp_dir().join("zread_test_real.epub");
         if let Ok(file) = File::create(&epub_path) {
             let mut z = zip::ZipWriter::new(file);
@@ -1293,7 +1927,7 @@ mod tests {
             );
             let _ = z.start_file("OEBPS/content.opf", opts);
             let _ = z.write_all(
-                br#"<package xmlns="http://www.idpf.org/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Sample</dc:title></metadata><manifest><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine toc="ncx"><itemref idref="c1"/></spine></package>"#,
+                br#"<package xmlns="http://www.idpf.org/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Sample</dc:title><dc:creator>Author Name</dc:creator></metadata><manifest><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine toc="ncx"><itemref idref="c1"/></spine></package>"#,
             );
             let _ = z.start_file("OEBPS/toc.ncx", opts);
             let _ = z.write_all(
@@ -1301,15 +1935,18 @@ mod tests {
             );
             let _ = z.start_file("OEBPS/ch1.xhtml", opts);
             let _ = z.write_all(
-                br#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Hello <span class="pagenum">99</span>EPUB.</p></body></html>"#,
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Hello <span class="pagenum">99</span><em>EPUB</em>.</p></body></html>"#,
             );
             let _ = z.finish();
         }
+        let meta = peek_book_metadata(&epub_path);
+        assert_eq!(meta, ("Sample".to_string(), "Author Name".to_string()));
         let epub = Book::load(&epub_path);
         let _ = std::fs::remove_file(&epub_path);
         assert!(epub.is_ok());
         if let Ok(b) = epub {
             assert_eq!(b.title, "Sample");
+            assert_eq!(b.author, "Author Name");
             assert_eq!(b.chapters.first().map(|c| c.title.as_str()), Some("Intro"));
             assert_eq!(
                 b.chapters

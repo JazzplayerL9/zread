@@ -1,22 +1,25 @@
-use crate::book::Book;
+use crate::book::{peek_book_metadata, Book};
 use crate::catalog::{download_book, search_catalog, CatalogBook};
 use crate::config::Config;
+use crate::dict::{lookup_word, DictEntry};
 use crate::layout::{
-    find_page_for_position, paginate_book, paragraph_search_matches, PaginatedBook,
+    extract_page_words, find_page_for_position, paginate_book, paragraph_search_matches,
+    PaginatedBook,
 };
-use crate::state::AppState;
+use crate::qr::QrCode;
+use crate::state::{AppState, BookMeta};
 use crate::theme::{theme_index_by_name, Theme, THEMES};
-use crate::upload::{UploadEvent, UploadServer};
+use crate::upload::{is_supported_book_ext, UploadEvent, UploadServer};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 pub type Anchor = (usize, usize, usize);
-pub const QUICK_MENU_COUNT: usize = 13;
-pub const HELP_LINE_COUNT: usize = 33;
+pub const QUICK_MENU_COUNT: usize = 18;
+pub const HELP_LINE_COUNT: usize = 39;
 const ESC_SHORT_TIMEOUT_MS: u64 = 500;
 const TOAST_DURATION_MS: u64 = 2500;
 
@@ -27,8 +30,12 @@ pub enum ScreenMode {
     QuickMenu,
     Toc,
     Bookmarks,
+    Footnotes,
     Goto,
     Note,
+    NotesView,
+    Dict,
+    Stats,
     Search,
     Catalog,
     Upload,
@@ -39,9 +46,13 @@ pub enum ScreenMode {
 #[derive(Debug, Clone)]
 pub struct LibraryEntry {
     pub name: String,
+    pub author: String,
     pub ext: String,
     pub path: PathBuf,
+    pub is_dir: bool,
+    pub is_parent: bool,
     pub pct: Option<u8>,
+    pub finished: bool,
     pub last_opened: u64,
     pub protected: bool,
 }
@@ -52,7 +63,12 @@ pub struct App {
     pub persist: bool,
     pub config: Config,
     pub state: AppState,
+
+    // Library state
     pub library: Vec<LibraryEntry>,
+    pub lib_subdir: Option<PathBuf>,
+    pub lib_filter: String,
+    pub lib_filtering: bool,
     pub lib_selected: usize,
     pub lib_confirm_delete: Option<LibraryEntry>,
 
@@ -65,7 +81,13 @@ pub struct App {
     pub paginated: Option<PaginatedBook>,
     pub current_page: usize,
     pub last_size: (u16, u16),
-    pub jump_history: Vec<(usize, usize, usize)>,
+    pub jump_history: Vec<Anchor>,
+    pub reading_last_tick: Instant,
+
+    // Hands-free Auto-Page-Turn state
+    pub auto_turn_active: bool,
+    pub auto_turn_paused: bool,
+    pub auto_turn_last: Instant,
 
     // Reader quick menu state
     pub menu_selected: usize,
@@ -76,15 +98,31 @@ pub struct App {
     // TOC state
     pub toc_selected: usize,
 
-    // Help state
+    // Help & Stats return state
     pub help_scroll: usize,
     pub help_return_mode: ScreenMode,
+    pub stats_return_mode: ScreenMode,
 
     // Bookmarks state
     pub bm_selected: usize,
 
-    // Quick Note state
+    // Footnotes popup state
+    pub fn_scroll: usize,
+
+    // Quick Note & Notes Viewer state
     pub note_buf: String,
+    pub notes_lines: Vec<String>,
+    pub notes_selected: usize,
+
+    // Dictionary lookup state
+    pub dict_words: Vec<String>,
+    pub dict_selected: usize,
+    pub dict_query: String,
+    pub dict_typing: bool,
+    pub dict_busy: bool,
+    pub dict_result: Option<Result<DictEntry, String>>,
+    pub dict_cancel: Option<Arc<AtomicBool>>,
+    pub dict_rx: Option<Receiver<Result<DictEntry, String>>>,
 
     // In-book Search state
     pub search_query: String,
@@ -106,6 +144,8 @@ pub struct App {
 
     // Wi-Fi Upload Portal state
     pub upload_server: Option<UploadServer>,
+    pub upload_qr: Vec<String>,
+    pub upload_show_qr: bool,
     pub upload_log: Vec<String>,
 
     // RSVP speed-reader state: (word, chapter_idx, para_idx, char_offset)
@@ -150,6 +190,7 @@ impl App {
     }
 
     fn build(config: Config, state: AppState, persist: bool) -> Self {
+        let now = Instant::now();
         Self {
             mode: ScreenMode::Library,
             should_quit: false,
@@ -157,6 +198,9 @@ impl App {
             config,
             state,
             library: Vec::new(),
+            lib_subdir: None,
+            lib_filter: String::new(),
+            lib_filtering: false,
             lib_selected: 0,
             lib_confirm_delete: None,
             status_msg: None,
@@ -166,13 +210,29 @@ impl App {
             current_page: 0,
             last_size: (0, 0),
             jump_history: Vec::new(),
+            reading_last_tick: now,
+            auto_turn_active: false,
+            auto_turn_paused: false,
+            auto_turn_last: now,
             menu_selected: 0,
             goto_buf: String::new(),
             toc_selected: 0,
             help_scroll: 0,
             help_return_mode: ScreenMode::Reader,
+            stats_return_mode: ScreenMode::Reader,
             bm_selected: 0,
+            fn_scroll: 0,
             note_buf: String::new(),
+            notes_lines: Vec::new(),
+            notes_selected: 0,
+            dict_words: Vec::new(),
+            dict_selected: 0,
+            dict_query: String::new(),
+            dict_typing: false,
+            dict_busy: false,
+            dict_result: None,
+            dict_cancel: None,
+            dict_rx: None,
             search_query: String::new(),
             search_typing: true,
             search_matches: Vec::new(),
@@ -188,11 +248,13 @@ impl App {
             cat_search_rx: None,
             cat_dl_rx: None,
             upload_server: None,
+            upload_qr: Vec::new(),
+            upload_show_qr: true,
             upload_log: Vec::new(),
             rsvp_words: Vec::new(),
             rsvp_idx: 0,
             rsvp_playing: false,
-            rsvp_last_tick: Instant::now(),
+            rsvp_last_tick: now,
             esc_hold_start: None,
             esc_last_seen: None,
         }
@@ -288,6 +350,19 @@ impl App {
         self.state.has_bookmark_in_range(&book.path, start, end_excl)
     }
 
+    pub fn current_page_footnotes(&self) -> Vec<(String, String)> {
+        let (Some(book), Some(pag)) = (&self.book, &self.paginated) else {
+            return Vec::new();
+        };
+        let Some(page) = pag.pages.get(self.current_page) else {
+            return Vec::new();
+        };
+        page.footnotes
+            .iter()
+            .filter_map(|id| book.footnotes.get(id).map(|txt| (id.clone(), txt.clone())))
+            .collect()
+    }
+
     pub fn chapter_pages_remaining(&self) -> usize {
         let Some(pag) = &self.paginated else {
             return 0;
@@ -301,6 +376,56 @@ impl App {
             .copied()
             .unwrap_or(pag.pages.len());
         next_ch_start.saturating_sub(self.current_page + 1)
+    }
+
+    pub fn chapter_minutes_left(&self) -> usize {
+        let Some(pag) = &self.paginated else {
+            return 0;
+        };
+        let Some(cur) = pag.pages.get(self.current_page) else {
+            return 0;
+        };
+        let next_ch_start = pag
+            .chapter_start_pages
+            .get(cur.start_chapter + 1)
+            .copied()
+            .unwrap_or(pag.pages.len());
+        let words: usize = pag
+            .pages
+            .get(self.current_page..next_ch_start)
+            .unwrap_or_default()
+            .iter()
+            .map(|p| p.word_count)
+            .sum();
+        if words == 0 {
+            0
+        } else {
+            words.div_ceil(usize::from(self.config.wpm.max(60)))
+        }
+    }
+
+    pub fn book_minutes_left(&self) -> usize {
+        let Some(pag) = &self.paginated else {
+            return 0;
+        };
+        let words: usize = pag
+            .pages
+            .get(self.current_page..)
+            .unwrap_or_default()
+            .iter()
+            .map(|p| p.word_count)
+            .sum();
+        if words == 0 {
+            0
+        } else {
+            words.div_ceil(usize::from(self.config.wpm.max(60)))
+        }
+    }
+
+    pub fn auto_turn_remaining_secs(&self) -> u64 {
+        let total = u64::from(self.config.auto_turn_secs.max(3));
+        let elapsed = self.auto_turn_last.elapsed().as_secs();
+        total.saturating_sub(elapsed)
     }
 
     pub fn refresh_library(&mut self) {
@@ -320,29 +445,72 @@ impl App {
                     &welcome,
                     "# Welcome to zread\n\n\
                     A lightweight TUI e-reader built for the Cardputer Zero.\n\n\
-                    Put `.epub`, `.md`, or `.txt` files into `~/Books` (or press `u` in Library to upload over Wi-Fi).\n\n\
+                    Put `.epub`, `.fb2`, `.html`, `.md`, or `.txt` files into `~/Books` (or press `u` in Library for the Wi-Fi portal with QR code).\n\n\
                     # Cardputer Controls\n\n\
                     - Keypad `c` / `x` (Right / Down) or `Space` turn pages forward.\n\
                     - Keypad `z` / `f` (Left / Up) turn pages backward.\n\
-                    - Press `Enter` in a book for the Quick Menu (TOC, bookmarks, go-to %, margins, paragraphs, theme).\n\
+                    - Press `Enter` in a book for the **Reader Quick Menu** (TOC, bookmarks, footnotes, dictionary, auto-turn, notes, stats, settings).\n\
                     - Press `?` anywhere for full controls, or hold `Esc` for 3 seconds to quit.\n",
                 );
             }
         }
 
-        for dir in self.config.resolved_scan_dirs() {
-            self.scan_dir(&dir);
+        let mut meta_dirty = false;
+        if let Some(subdir) = self.lib_subdir.clone() {
+            self.library.push(LibraryEntry {
+                name: "..".to_string(),
+                author: "Parent folder".to_string(),
+                ext: "DIR".to_string(),
+                path: subdir
+                    .parent()
+                    .map_or_else(|| books_dir.clone(), Path::to_path_buf),
+                is_dir: true,
+                is_parent: true,
+                pct: None,
+                finished: false,
+                last_opened: u64::MAX,
+                protected: true,
+            });
+            self.scan_dir(&subdir, true, &mut meta_dirty);
+        } else {
+            let primary = self.config.resolved_library_dir();
+            for dir in self.config.resolved_scan_dirs() {
+                let include_subdirs = dir == primary;
+                self.scan_dir(&dir, include_subdirs, &mut meta_dirty);
+            }
         }
 
-        if self.config.sort_by_recent {
-            self.library.sort_by(|a, b| {
-                b.last_opened
-                    .cmp(&a.last_opened)
-                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            });
-        } else {
-            self.library.sort_by_key(|a| a.name.to_lowercase());
+        if meta_dirty {
+            self.save_state();
         }
+
+        let filter = self.lib_filter.trim().to_ascii_lowercase();
+        if !filter.is_empty() {
+            self.library.retain(|e| {
+                e.is_parent
+                    || e.name.to_ascii_lowercase().contains(&filter)
+                    || e.author.to_ascii_lowercase().contains(&filter)
+            });
+        }
+
+        if self.config.hide_finished {
+            self.library.retain(|e| e.is_dir || !e.finished);
+        }
+
+        let sort_recent = self.config.sort_by_recent;
+        self.library.sort_by(|a, b| {
+            b.is_parent
+                .cmp(&a.is_parent)
+                .then_with(|| b.is_dir.cmp(&a.is_dir))
+                .then_with(|| {
+                    if sort_recent {
+                        b.last_opened.cmp(&a.last_opened)
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
 
         if self.library.is_empty() {
             self.lib_selected = 0;
@@ -357,50 +525,109 @@ impl App {
         }
     }
 
-    fn scan_dir(&mut self, dir: &Path) {
+    fn scan_dir(&mut self, dir: &Path, include_subdirs: bool, meta_dirty: &mut bool) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
         for entry in entries.flatten() {
             let raw_path = entry.path();
-            if raw_path.is_dir() {
-                continue;
-            }
-            let path = std::fs::canonicalize(&raw_path).unwrap_or(raw_path);
-            let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let file_name = raw_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
             if file_name.starts_with('.') {
                 continue;
             }
-            let ext = path
+            if raw_path.is_dir() {
+                if include_subdirs && file_name != "Notes" {
+                    let path = std::fs::canonicalize(&raw_path).unwrap_or(raw_path);
+                    if !self.library.iter().any(|e| e.path == path) {
+                        self.library.push(LibraryEntry {
+                            name: file_name.replace('_', " "),
+                            author: "Folder".to_string(),
+                            ext: "DIR".to_string(),
+                            path,
+                            is_dir: true,
+                            is_parent: false,
+                            pct: None,
+                            finished: false,
+                            last_opened: 0,
+                            protected: true,
+                        });
+                    }
+                }
+                continue;
+            }
+            let ext = raw_path
                 .extension()
                 .and_then(|e| e.to_str())
                 .map_or_default(str::to_ascii_lowercase);
-            if matches!(ext.as_str(), "epub" | "txt" | "md") {
-                if self.library.iter().any(|e| e.path == path) {
-                    continue;
-                }
-                let name = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Untitled")
-                    .replace('_', " ");
-                let key = path.to_string_lossy().to_string();
-                let prog = self.state.progress.get(&key);
-                let pct = prog.map(|p| p.pct);
-                let last_opened = prog.map_or(0, |p| p.last_opened);
-                let protected = matches!(
-                    file_name,
-                    "Welcome.md" | "Cardputer_Zero_Field_Guide.epub"
-                );
-                self.library.push(LibraryEntry {
-                    name,
-                    ext: ext.to_uppercase(),
-                    path,
-                    pct,
-                    last_opened,
-                    protected,
-                });
+            if !is_supported_book_ext(&ext) {
+                continue;
             }
+            let path = std::fs::canonicalize(&raw_path).unwrap_or(raw_path);
+            if self.library.iter().any(|e| e.path == path) {
+                continue;
+            }
+            let key = path.to_string_lossy().to_string();
+            let mtime = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+
+            let (name, author) = if let Some(cached) = self.state.metadata.get(&key) {
+                if cached.mtime == mtime && !cached.title.is_empty() {
+                    (cached.title.clone(), cached.author.clone())
+                } else {
+                    let (t, a) = peek_book_metadata(&path);
+                    self.state.metadata.insert(
+                        key.clone(),
+                        BookMeta {
+                            title: t.clone(),
+                            author: a.clone(),
+                            mtime,
+                        },
+                    );
+                    *meta_dirty = true;
+                    (t, a)
+                }
+            } else {
+                let (t, a) = peek_book_metadata(&path);
+                self.state.metadata.insert(
+                    key.clone(),
+                    BookMeta {
+                        title: t.clone(),
+                        author: a.clone(),
+                        mtime,
+                    },
+                );
+                *meta_dirty = true;
+                (t, a)
+            };
+
+            let prog = self.state.progress.get(&key);
+            let pct = prog.map(|p| p.pct);
+            let last_opened = prog.map_or(0, |p| p.last_opened);
+            let finished = self.state.is_finished(&path);
+            let protected = matches!(
+                file_name.as_str(),
+                "Welcome.md" | "Cardputer_Zero_Field_Guide.epub"
+            );
+            self.library.push(LibraryEntry {
+                name,
+                author,
+                ext: ext.to_uppercase(),
+                path,
+                is_dir: false,
+                is_parent: false,
+                pct,
+                finished,
+                last_opened,
+                protected,
+            });
         }
     }
 
@@ -418,6 +645,9 @@ impl App {
                 };
                 self.book = Some(book);
                 self.jump_history.clear();
+                self.auto_turn_active = false;
+                self.auto_turn_paused = false;
+                self.reading_last_tick = Instant::now();
                 self.repaginate(
                     w,
                     h,
@@ -454,7 +684,7 @@ impl App {
         }
     }
 
-    pub fn current_anchor(&self) -> Option<(usize, usize, usize)> {
+    pub fn current_anchor(&self) -> Option<Anchor> {
         let pag = self.paginated.as_ref()?;
         let page = pag.pages.get(self.current_page)?;
         Some((page.start_chapter, page.start_para, page.start_char))
@@ -476,7 +706,7 @@ impl App {
         }
     }
 
-    fn repaginate(&mut self, width: u16, height: u16, anchor: Option<(usize, usize, usize)>) {
+    fn repaginate(&mut self, width: u16, height: u16, anchor: Option<Anchor>) {
         let Some(book) = &self.book else {
             return;
         };
@@ -567,8 +797,12 @@ impl App {
     pub fn start_upload_server(&mut self) {
         self.stop_upload_server();
         self.upload_log.clear();
-        match UploadServer::start(self.config.resolved_library_dir()) {
+        self.upload_qr.clear();
+        match UploadServer::start(self.config.resolved_library_dir(), Config::config_path()) {
             Ok(server) => {
+                self.upload_qr = QrCode::encode(&server.url)
+                    .map_or_default(|q| q.to_half_block_lines());
+                self.upload_show_qr = !self.upload_qr.is_empty();
                 self.upload_server = Some(server);
                 self.mode = ScreenMode::Upload;
                 self.clear_toast();
@@ -594,8 +828,156 @@ impl App {
         self.cat_dl_rx = None;
     }
 
+    fn cancel_dict_job(&mut self) {
+        if let Some(flag) = self.dict_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.dict_busy = false;
+        self.dict_rx = None;
+    }
+
+    fn start_dict_lookup(&mut self, word: String) {
+        self.cancel_dict_job();
+        if word.trim().is_empty() {
+            return;
+        }
+        self.dict_busy = true;
+        self.dict_result = None;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.dict_cancel = Some(Arc::clone(&cancel));
+        let (tx, rx) = mpsc::channel();
+        self.dict_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(lookup_word(&word, &cancel));
+        });
+    }
+
+    fn note_file_path(&self) -> Option<PathBuf> {
+        let book = self.book.as_ref()?;
+        let safe_stem = book
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Book");
+        Some(
+            self.config
+                .resolved_library_dir()
+                .join("Notes")
+                .join(format!("{safe_stem}.md")),
+        )
+    }
+
+    fn open_notes_viewer(&mut self) {
+        self.notes_lines.clear();
+        self.notes_selected = 0;
+        if let Some(path) = self.note_file_path() {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                for line in raw.lines() {
+                    let trimmed = line.trim();
+                    if let Some(item) = trimmed.strip_prefix("- ") {
+                        self.notes_lines.push(item.to_string());
+                    }
+                }
+            }
+        }
+        self.mode = ScreenMode::NotesView;
+    }
+
+    fn delete_selected_note_line(&mut self) {
+        if self.notes_selected >= self.notes_lines.len() {
+            return;
+        }
+        self.notes_lines.remove(self.notes_selected);
+        if !self.notes_lines.is_empty() && self.notes_selected >= self.notes_lines.len() {
+            self.notes_selected = self.notes_lines.len() - 1;
+        } else if self.notes_lines.is_empty() {
+            self.notes_selected = 0;
+        }
+        if !self.persist {
+            return;
+        }
+        if let (Some(book), Some(path)) = (&self.book, self.note_file_path()) {
+            let mut content = format!("# Notes: {}\n\n", book.title);
+            for line in &self.notes_lines {
+                content.push_str("- ");
+                content.push_str(line);
+                content.push('\n');
+            }
+            let _ = std::fs::write(&path, content);
+        }
+    }
+
+    fn open_dictionary(&mut self) {
+        self.cancel_dict_job();
+        self.dict_words = self
+            .paginated
+            .as_ref()
+            .and_then(|p| p.pages.get(self.current_page))
+            .map_or_default(extract_page_words);
+        self.dict_selected = 0;
+        self.dict_query.clear();
+        self.dict_typing = self.dict_words.is_empty();
+        self.dict_result = None;
+        self.mode = ScreenMode::Dict;
+    }
+
+    fn open_footnotes(&mut self) {
+        let fns = self.current_page_footnotes();
+        if fns.is_empty() {
+            self.set_toast("No footnotes on this page");
+            return;
+        }
+        self.fn_scroll = 0;
+        self.mode = ScreenMode::Footnotes;
+    }
+
+    fn toggle_auto_turn(&mut self) {
+        self.auto_turn_active = !self.auto_turn_active;
+        self.auto_turn_paused = false;
+        self.auto_turn_last = Instant::now();
+        self.set_toast(if self.auto_turn_active {
+            format!("Auto-turn ON ({}s)", self.config.auto_turn_secs)
+        } else {
+            "Auto-turn OFF".to_string()
+        });
+    }
+
     pub fn tick(&mut self) -> bool {
         let mut redraw = false;
+
+        // Track reading time in 15-second increments while actively reading.
+        if matches!(self.mode, ScreenMode::Reader | ScreenMode::Rsvp) {
+            let elapsed = self.reading_last_tick.elapsed().as_secs();
+            if elapsed >= 15 {
+                let capped = elapsed.min(60);
+                self.state.stats.record_activity(0, capped);
+                self.save_state();
+                self.reading_last_tick = Instant::now();
+            }
+        } else {
+            self.reading_last_tick = Instant::now();
+        }
+
+        // Hands-free Auto-Page-Turn
+        if self.mode == ScreenMode::Reader && self.auto_turn_active && !self.auto_turn_paused {
+            let interval = Duration::from_secs(u64::from(self.config.auto_turn_secs.max(3)));
+            if self.auto_turn_last.elapsed() >= interval {
+                self.auto_turn_last = Instant::now();
+                let total_pages = self.paginated.as_ref().map_or(1, |p| p.pages.len());
+                if self.current_page + 1 < total_pages {
+                    self.current_page += 1;
+                    self.state.pages_read = self.state.pages_read.saturating_add(1);
+                    self.state.stats.record_activity(1, 0);
+                    self.save_current_progress();
+                } else {
+                    self.auto_turn_active = false;
+                    self.set_toast("Reached end of book");
+                }
+                redraw = true;
+            } else if self.auto_turn_last.elapsed().subsec_millis() < 150 {
+                redraw = true;
+            }
+        }
 
         if let Some(at) = self.status_msg_at {
             if at.elapsed() > Duration::from_millis(TOAST_DURATION_MS) {
@@ -628,6 +1010,8 @@ impl App {
                         let key = path.to_string_lossy().to_string();
                         self.state.progress.remove(&key);
                         self.state.bookmarks.remove(&key);
+                        self.state.metadata.remove(&key);
+                        self.state.finished.remove(&key);
                         if self.state.last_book.as_deref() == Some(key.as_str()) {
                             self.state.last_book = None;
                         }
@@ -638,6 +1022,14 @@ impl App {
                         self.save_state();
                         format!("Deleted {name}")
                     }
+                    UploadEvent::ConfigUpdated(cfg) => {
+                        self.config = *cfg;
+                        if self.book.is_some() && self.last_size != (0, 0) {
+                            let anchor = self.current_anchor();
+                            self.repaginate(self.last_size.0, self.last_size.1, anchor);
+                        }
+                        "Settings updated from browser".to_string()
+                    }
                 };
                 if self.upload_log.len() >= 12 {
                     self.upload_log.remove(0);
@@ -646,6 +1038,16 @@ impl App {
             }
             self.refresh_library();
             redraw = true;
+        }
+
+        if let Some(rx) = &self.dict_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.dict_busy = false;
+                self.dict_rx = None;
+                self.dict_cancel = None;
+                self.dict_result = Some(res);
+                redraw = true;
+            }
         }
 
         if let Some(rx) = &self.cat_search_rx {
@@ -750,7 +1152,6 @@ impl App {
             return;
         }
 
-        // Any other key cancels Esc hold.
         self.esc_hold_start = None;
         self.esc_last_seen = None;
 
@@ -760,8 +1161,12 @@ impl App {
             ScreenMode::QuickMenu => self.handle_quick_menu_key(key),
             ScreenMode::Toc => self.handle_toc_key(key),
             ScreenMode::Bookmarks => self.handle_bookmarks_key(key),
+            ScreenMode::Footnotes => self.handle_footnotes_key(key),
             ScreenMode::Goto => self.handle_goto_key(key),
             ScreenMode::Note => self.handle_note_key(key),
+            ScreenMode::NotesView => self.handle_notes_view_key(key),
+            ScreenMode::Dict => self.handle_dict_key(key),
+            ScreenMode::Stats => self.handle_stats_key(key),
             ScreenMode::Search => self.handle_search_key(key),
             ScreenMode::Catalog => self.handle_catalog_key(key),
             ScreenMode::Upload => self.handle_upload_key(key),
@@ -772,6 +1177,7 @@ impl App {
 
     fn quit_cleanly(&mut self) {
         self.cancel_catalog_job();
+        self.cancel_dict_job();
         self.stop_upload_server();
         self.save_current_progress();
         self.save_config();
@@ -781,7 +1187,22 @@ impl App {
     fn handle_esc_short(&mut self) {
         match self.mode {
             ScreenMode::Library => {
+                if self.lib_filtering {
+                    self.lib_filtering = false;
+                    self.lib_filter.clear();
+                    self.refresh_library();
+                    return;
+                }
+                if !self.lib_filter.is_empty() {
+                    self.lib_filter.clear();
+                    self.refresh_library();
+                    return;
+                }
                 if self.lib_confirm_delete.take().is_some() {
+                    return;
+                }
+                if self.lib_subdir.is_some() {
+                    self.leave_subdir();
                     return;
                 }
                 if self.book.is_some() {
@@ -805,12 +1226,24 @@ impl App {
                     self.mode = ScreenMode::Library;
                 }
             }
+            ScreenMode::Dict => {
+                if self.dict_busy {
+                    self.cancel_dict_job();
+                } else if self.dict_result.is_some() {
+                    self.dict_result = None;
+                } else if self.dict_typing && !self.dict_words.is_empty() {
+                    self.dict_typing = false;
+                } else {
+                    self.mode = ScreenMode::Reader;
+                }
+            }
             ScreenMode::Upload => {
                 self.stop_upload_server();
                 self.refresh_library();
                 self.mode = ScreenMode::Library;
             }
             ScreenMode::Reader => {
+                self.auto_turn_active = false;
                 self.save_current_progress();
                 self.clear_toast();
                 self.refresh_library();
@@ -819,11 +1252,16 @@ impl App {
             ScreenMode::Help => {
                 self.mode = self.help_return_mode;
             }
+            ScreenMode::Stats => {
+                self.mode = self.stats_return_mode;
+            }
             ScreenMode::QuickMenu
             | ScreenMode::Toc
             | ScreenMode::Bookmarks
+            | ScreenMode::Footnotes
             | ScreenMode::Goto
             | ScreenMode::Note
+            | ScreenMode::NotesView
             | ScreenMode::Search => {
                 self.mode = ScreenMode::Reader;
             }
@@ -833,7 +1271,51 @@ impl App {
         }
     }
 
+    fn leave_subdir(&mut self) {
+        let root = std::fs::canonicalize(self.config.resolved_library_dir())
+            .unwrap_or_else(|_| self.config.resolved_library_dir());
+        if let Some(cur) = &self.lib_subdir {
+            let parent = cur.parent().map(Path::to_path_buf);
+            if parent.as_deref() == Some(root.as_path()) || parent.is_none() {
+                self.lib_subdir = None;
+            } else {
+                self.lib_subdir = parent;
+            }
+        }
+        self.lib_selected = 0;
+        self.refresh_library();
+    }
+
     fn handle_library_key(&mut self, key: KeyEvent) {
+        if self.lib_filtering {
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('u') {
+                self.lib_filter.clear();
+                self.refresh_library();
+                return;
+            }
+            if key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                return;
+            }
+            match key.code {
+                KeyCode::Enter => {
+                    self.lib_filtering = false;
+                }
+                KeyCode::Backspace => {
+                    self.lib_filter.pop();
+                    self.refresh_library();
+                }
+                KeyCode::Char(c) => {
+                    self.lib_filter.push(c);
+                    self.refresh_library();
+                }
+                _ => {}
+            }
+            return;
+        }
+
         if let Some(target) = self.lib_confirm_delete.clone() {
             match key.code {
                 KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
@@ -855,6 +1337,9 @@ impl App {
             KeyCode::Char('q') => {
                 self.set_toast("Press Q or hold Esc (3s) to quit");
             }
+            KeyCode::Char('/') => {
+                self.lib_filtering = true;
+            }
             KeyCode::Char('x' | 'j') | KeyCode::Down => {
                 self.clear_toast();
                 if !self.library.is_empty() {
@@ -871,19 +1356,62 @@ impl App {
                 }
             }
             KeyCode::Char('z') | KeyCode::Left => {
-                if self.book.is_some() {
+                if self.lib_subdir.is_some() {
+                    self.leave_subdir();
+                } else if !self.lib_filter.is_empty() {
+                    self.lib_filter.clear();
+                    self.refresh_library();
+                } else if self.book.is_some() {
                     self.clear_toast();
                     self.mode = ScreenMode::Reader;
                 }
             }
             KeyCode::Enter | KeyCode::Char(' ' | 'c' | '4') | KeyCode::Right => {
                 if let Some(entry) = self.library.get(self.lib_selected).cloned() {
-                    self.open_book(&entry.path);
+                    if entry.is_parent {
+                        self.leave_subdir();
+                    } else if entry.is_dir {
+                        self.lib_subdir = Some(entry.path);
+                        self.lib_selected = 0;
+                        self.refresh_library();
+                    } else {
+                        self.open_book(&entry.path);
+                    }
                 }
+            }
+            KeyCode::Char('F') => {
+                if let Some(entry) = self.library.get(self.lib_selected).cloned() {
+                    if !entry.is_dir {
+                        let done = self.state.toggle_finished(&entry.path);
+                        self.save_state();
+                        self.refresh_library();
+                        self.set_toast(if done {
+                            "Marked finished"
+                        } else {
+                            "Marked unread"
+                        });
+                    }
+                }
+            }
+            KeyCode::Char('h') => {
+                self.config.hide_finished = !self.config.hide_finished;
+                self.save_config();
+                self.refresh_library();
+                self.set_toast(if self.config.hide_finished {
+                    "Hiding finished books"
+                } else {
+                    "Showing all books"
+                });
+            }
+            KeyCode::Char('i') => {
+                self.stats_return_mode = ScreenMode::Library;
+                self.mode = ScreenMode::Stats;
             }
             KeyCode::Char('d' | '6') | KeyCode::Backspace | KeyCode::Delete => {
                 if let Some(entry) = self.library.get(self.lib_selected).cloned() {
-                    if entry.protected {
+                    if entry.is_dir {
+                        self.set_toast("Cannot delete folder here");
+                    } else if entry.protected {
                         self.set_toast("Help guide cannot be deleted");
                     } else {
                         self.lib_confirm_delete = Some(entry);
@@ -928,7 +1456,7 @@ impl App {
     }
 
     fn delete_library_entry(&mut self, entry: &LibraryEntry) {
-        if entry.protected {
+        if entry.protected || entry.is_dir {
             return;
         }
         match std::fs::remove_file(&entry.path) {
@@ -936,6 +1464,8 @@ impl App {
                 let key = entry.path.to_string_lossy().to_string();
                 self.state.progress.remove(&key);
                 self.state.bookmarks.remove(&key);
+                self.state.metadata.remove(&key);
+                self.state.finished.remove(&key);
                 if self.state.last_book.as_deref() == Some(key.as_str()) {
                     self.state.last_book = None;
                 }
@@ -956,6 +1486,36 @@ impl App {
     fn handle_reader_key(&mut self, key: KeyEvent) {
         let total_pages = self.paginated.as_ref().map_or(1, |p| p.pages.len());
 
+        if self.auto_turn_active {
+            match key.code {
+                KeyCode::Char(' ') => {
+                    self.auto_turn_paused = !self.auto_turn_paused;
+                    self.auto_turn_last = Instant::now();
+                    self.set_toast(if self.auto_turn_paused {
+                        "Auto-turn paused"
+                    } else {
+                        "Auto-turn resumed"
+                    });
+                    return;
+                }
+                KeyCode::Char('+' | '=') => {
+                    self.config.auto_turn_secs =
+                        self.config.auto_turn_secs.saturating_add(2).min(120);
+                    self.save_config();
+                    self.set_toast(format!("Auto-turn: {}s", self.config.auto_turn_secs));
+                    return;
+                }
+                KeyCode::Char('-') => {
+                    self.config.auto_turn_secs =
+                        self.config.auto_turn_secs.saturating_sub(2).max(3);
+                    self.save_config();
+                    self.set_toast(format!("Auto-turn: {}s", self.config.auto_turn_secs));
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         match key.code {
             KeyCode::Char('Q') => {
                 self.quit_cleanly();
@@ -964,6 +1524,7 @@ impl App {
                 self.set_toast("Press Q or hold Esc (3s) to quit");
             }
             KeyCode::Char('l') => {
+                self.auto_turn_active = false;
                 self.save_current_progress();
                 self.clear_toast();
                 self.refresh_library();
@@ -973,24 +1534,38 @@ impl App {
                 self.menu_selected = 0;
                 self.mode = ScreenMode::QuickMenu;
             }
-            // Down / Right -> Forward
+            KeyCode::Char('A') => {
+                self.toggle_auto_turn();
+            }
+            KeyCode::Char('F') => {
+                self.open_footnotes();
+            }
+            KeyCode::Char('D') => {
+                self.open_dictionary();
+            }
+            KeyCode::Char('i') => {
+                self.stats_return_mode = ScreenMode::Reader;
+                self.mode = ScreenMode::Stats;
+            }
             KeyCode::Char(' ' | 'x' | 'c' | 'j' | 'n')
             | KeyCode::Down
             | KeyCode::Right
             | KeyCode::PageDown => {
                 self.clear_toast();
+                self.auto_turn_last = Instant::now();
                 if self.current_page + 1 < total_pages {
                     self.current_page += 1;
                     self.state.pages_read = self.state.pages_read.saturating_add(1);
+                    self.state.stats.record_activity(1, 0);
                     self.save_current_progress();
                 }
             }
-            // Up / Left -> Backward
             KeyCode::Char('f' | 'z' | 'k' | 'p')
             | KeyCode::Up
             | KeyCode::Left
             | KeyCode::PageUp => {
                 self.clear_toast();
+                self.auto_turn_last = Instant::now();
                 if self.current_page > 0 {
                     self.current_page -= 1;
                     self.save_current_progress();
@@ -1130,10 +1705,13 @@ impl App {
                         self.mode = ScreenMode::Bookmarks;
                     }
                     3 => {
+                        self.open_footnotes();
+                    }
+                    4 => {
                         self.goto_buf.clear();
                         self.mode = ScreenMode::Goto;
                     }
-                    4 => {
+                    5 => {
                         self.search_query.clear();
                         self.search_typing = true;
                         self.search_matches.clear();
@@ -1141,28 +1719,166 @@ impl App {
                         self.search_selected = 0;
                         self.mode = ScreenMode::Search;
                     }
-                    5 => {
+                    6 => {
+                        self.open_dictionary();
+                    }
+                    7 => {
                         self.note_buf.clear();
                         self.mode = ScreenMode::Note;
                     }
-                    6 => {
+                    8 => {
+                        self.open_notes_viewer();
+                    }
+                    9 => {
                         self.enter_rsvp();
                     }
-                    7 => self.toggle_margins(),
-                    8 => self.toggle_compact_paragraphs(),
-                    9 => self.toggle_zen_mode(),
-                    10 => self.cycle_theme(),
+                    10 => {
+                        self.toggle_auto_turn();
+                    }
                     11 => {
+                        self.stats_return_mode = ScreenMode::Reader;
+                        self.mode = ScreenMode::Stats;
+                    }
+                    12 => self.toggle_margins(),
+                    13 => self.toggle_compact_paragraphs(),
+                    14 => self.toggle_zen_mode(),
+                    15 => self.cycle_theme(),
+                    16 => {
+                        self.auto_turn_active = false;
                         self.save_current_progress();
                         self.clear_toast();
                         self.refresh_library();
                         self.mode = ScreenMode::Library;
                     }
-                    12 => self.quit_cleanly(),
+                    17 => self.quit_cleanly(),
                     _ => {}
                 }
             }
             _ => {}
+        }
+    }
+
+    fn handle_footnotes_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('F' | 'q' | 'z' | ' ') | KeyCode::Left => {
+                self.mode = ScreenMode::Reader;
+            }
+            KeyCode::Char('x' | 'j') | KeyCode::Down => {
+                self.fn_scroll = self.fn_scroll.saturating_add(1);
+            }
+            KeyCode::Char('f' | 'k') | KeyCode::Up => {
+                self.fn_scroll = self.fn_scroll.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_notes_view_key(&mut self, key: KeyEvent) {
+        let count = self.notes_lines.len();
+        match key.code {
+            KeyCode::Char('q' | 'z') | KeyCode::Left => {
+                self.mode = ScreenMode::Reader;
+            }
+            KeyCode::Char('n' | 'N') => {
+                self.note_buf.clear();
+                self.mode = ScreenMode::Note;
+            }
+            KeyCode::Char('x' | 'j') | KeyCode::Down => {
+                if count > 0 {
+                    self.notes_selected = (self.notes_selected + 1) % count;
+                }
+            }
+            KeyCode::Char('f' | 'k') | KeyCode::Up => {
+                if count > 0 {
+                    self.notes_selected =
+                        self.notes_selected.checked_sub(1).unwrap_or(count - 1);
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Backspace | KeyCode::Delete => {
+                self.delete_selected_note_line();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_dict_key(&mut self, key: KeyEvent) {
+        if self.dict_busy {
+            return;
+        }
+        if self.dict_result.is_some() {
+            if matches!(
+                key.code,
+                KeyCode::Char('z' | 'q' | ' ') | KeyCode::Left | KeyCode::Enter
+            ) {
+                self.dict_result = None;
+            }
+            return;
+        }
+        if self.dict_typing {
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('u') {
+                self.dict_query.clear();
+                return;
+            }
+            if key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                return;
+            }
+            match key.code {
+                KeyCode::Enter => {
+                    let q = self.dict_query.clone();
+                    if !q.trim().is_empty() {
+                        self.start_dict_lookup(q);
+                    }
+                }
+                KeyCode::Backspace => {
+                    self.dict_query.pop();
+                }
+                KeyCode::Char(c)
+                    if (c.is_alphabetic() || c == '-' || c == '\'') && self.dict_query.len() < 32 =>
+                {
+                    self.dict_query.push(c);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        let count = self.dict_words.len();
+        match key.code {
+            KeyCode::Char('z' | 'q' | 'D') | KeyCode::Left => {
+                self.mode = ScreenMode::Reader;
+            }
+            KeyCode::Char('/') => {
+                self.dict_query.clear();
+                self.dict_typing = true;
+            }
+            KeyCode::Char('x' | 'j') | KeyCode::Down => {
+                if count > 0 {
+                    self.dict_selected = (self.dict_selected + 1) % count;
+                }
+            }
+            KeyCode::Char('f' | 'k') | KeyCode::Up => {
+                if count > 0 {
+                    self.dict_selected = self.dict_selected.checked_sub(1).unwrap_or(count - 1);
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ' | 'c') | KeyCode::Right => {
+                if let Some(word) = self.dict_words.get(self.dict_selected).cloned() {
+                    self.start_dict_lookup(word);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_stats_key(&mut self, key: KeyEvent) {
+        if matches!(
+            key.code,
+            KeyCode::Char('i' | 'q' | 'z' | ' ') | KeyCode::Left | KeyCode::Enter
+        ) {
+            self.mode = self.stats_return_mode;
         }
     }
 
@@ -1412,13 +2128,18 @@ impl App {
     }
 
     fn handle_upload_key(&mut self, key: KeyEvent) {
-        if matches!(
-            key.code,
-            KeyCode::Char('q' | 'z' | 'u') | KeyCode::Left | KeyCode::Enter
-        ) {
-            self.stop_upload_server();
-            self.refresh_library();
-            self.mode = ScreenMode::Library;
+        match key.code {
+            KeyCode::Char(' ' | 'v') => {
+                if !self.upload_qr.is_empty() {
+                    self.upload_show_qr = !self.upload_show_qr;
+                }
+            }
+            KeyCode::Char('q' | 'z' | 'u') | KeyCode::Left | KeyCode::Enter => {
+                self.stop_upload_server();
+                self.refresh_library();
+                self.mode = ScreenMode::Library;
+            }
+            _ => {}
         }
     }
 
@@ -1461,14 +2182,12 @@ impl App {
             self.set_toast("Saved note!");
             return;
         }
-        let notes_dir = self.config.resolved_library_dir().join("Notes");
-        let _ = std::fs::create_dir_all(&notes_dir);
-        let safe_stem = book
-            .path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Book");
-        let note_path = notes_dir.join(format!("{safe_stem}.md"));
+        let Some(note_path) = self.note_file_path() else {
+            return;
+        };
+        if let Some(parent) = note_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         let (ch, _, _) = self.current_anchor().unwrap_or((0, 0, 0));
         let pct = self.current_pct();
 
@@ -1570,7 +2289,6 @@ impl App {
             return;
         }
 
-        // Browse search results with diamond keys (f/x/c/z) or arrows!
         match key.code {
             KeyCode::Char('/') => {
                 self.search_typing = true;
@@ -1714,29 +2432,42 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::book::{Book, Chapter, Paragraph};
+    use crate::book::{Book, Chapter, ParaKind, Paragraph, SpanStyle, StyledSpan};
+    use std::collections::HashMap;
 
     fn test_app_with_book() -> App {
         let mut app = App::new_in_memory(Config::default(), AppState::default());
+        let mut footnotes = HashMap::new();
+        footnotes.insert("fn1".to_string(), "Footnote detail for testing.".to_string());
+        let mut paras: Vec<Paragraph> = (0..20)
+            .map(|i| {
+                Paragraph::body(format!(
+                    "Paragraph {i} with enough words to wrap across lines."
+                ))
+            })
+            .collect();
+        if let Some(first) = paras.first_mut() {
+            first.footnotes = vec!["fn1".to_string()];
+            first.spans = vec![StyledSpan {
+                text: first.text.clone(),
+                style: SpanStyle::Normal,
+            }];
+        }
         let book = Book {
             title: "Test Book".to_string(),
+            author: "Test Author".to_string(),
             path: PathBuf::from("/tmp/zread_test_book.epub"),
             chapters: vec![
                 Chapter {
                     title: "Chapter One".to_string(),
-                    paragraphs: (0..20)
-                        .map(|i| {
-                            Paragraph::body(format!(
-                                "Paragraph {i} with enough words to wrap across lines."
-                            ))
-                        })
-                        .collect(),
+                    paragraphs: paras,
                 },
                 Chapter {
                     title: "Chapter Two".to_string(),
-                    paragraphs: vec![Paragraph::body("Second chapter text.")],
+                    paragraphs: vec![Paragraph::new(ParaKind::Body, "Second chapter text.")],
                 },
             ],
+            footnotes,
         };
         app.book = Some(book);
         app.last_size = (40, 12);
@@ -1772,16 +2503,35 @@ mod tests {
         app.handle_key(key(KeyCode::Char('f')));
         assert_eq!(app.current_page, 0);
 
-        app.handle_key(key(KeyCode::Char('t')));
-        assert_eq!(app.mode, ScreenMode::Toc);
-        app.handle_key(key(KeyCode::Esc));
-        app.handle_key(release_esc(KeyCode::Esc));
-        assert_eq!(app.mode, ScreenMode::Reader);
-
-        app.handle_key(key(KeyCode::Char('l')));
-        assert_eq!(app.mode, ScreenMode::Library);
+        // Footnotes popup on page 0
+        app.handle_key(key(KeyCode::Char('F')));
+        assert_eq!(app.mode, ScreenMode::Footnotes);
         app.handle_key(key(KeyCode::Char('z')));
         assert_eq!(app.mode, ScreenMode::Reader);
+
+        // Dictionary modal extracts page words
+        app.handle_key(key(KeyCode::Char('D')));
+        assert_eq!(app.mode, ScreenMode::Dict);
+        assert_ne!(app.dict_words.len(), 0);
+        app.handle_key(key(KeyCode::Char('z')));
+        assert_eq!(app.mode, ScreenMode::Reader);
+
+        // Stats screen
+        app.handle_key(key(KeyCode::Char('i')));
+        assert_eq!(app.mode, ScreenMode::Stats);
+        app.handle_key(key(KeyCode::Char('z')));
+        assert_eq!(app.mode, ScreenMode::Reader);
+
+        // Auto-turn toggle & speed adjust
+        app.handle_key(key(KeyCode::Char('A')));
+        assert!(app.auto_turn_active);
+        let old_s = app.config.auto_turn_secs;
+        app.handle_key(key(KeyCode::Char('+')));
+        assert_eq!(app.config.auto_turn_secs, old_s + 2);
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert!(app.auto_turn_paused);
+        app.handle_key(key(KeyCode::Char('A')));
+        assert!(!app.auto_turn_active);
     }
 
     #[test]
@@ -1792,12 +2542,10 @@ mod tests {
         assert!(app.is_current_page_bookmarked());
         assert_eq!(app.active_status_msg(), Some("Bookmarked!"));
 
-        // Toggle off with second 'm'
         app.handle_key(key(KeyCode::Char('m')));
         assert!(!app.is_current_page_bookmarked());
         assert_eq!(app.active_status_msg(), Some("Bookmark removed"));
 
-        // Re-add and delete from Bookmarks modal
         app.handle_key(key(KeyCode::Char('m')));
         app.handle_key(key(KeyCode::Char('b')));
         assert_eq!(app.mode, ScreenMode::Bookmarks);
@@ -1815,7 +2563,6 @@ mod tests {
     #[test]
     fn esc_hold_and_capital_q_guard() {
         let mut app = test_app_with_book();
-        // Lowercase 'q' should warn rather than accidentally quitting
         app.handle_key(key(KeyCode::Char('q')));
         assert!(!app.should_quit);
         assert!(app.active_status_msg().is_some());
@@ -1835,17 +2582,25 @@ mod tests {
         app.library = vec![
             LibraryEntry {
                 name: "Welcome".to_string(),
+                author: String::new(),
                 ext: "MD".to_string(),
                 path: PathBuf::from("/tmp/zread_nonexistent_welcome.md"),
+                is_dir: false,
+                is_parent: false,
                 pct: None,
+                finished: false,
                 last_opened: 0,
                 protected: true,
             },
             LibraryEntry {
                 name: "Removable".to_string(),
+                author: "Auth".to_string(),
                 ext: "EPUB".to_string(),
                 path: PathBuf::from("/tmp/zread_nonexistent_book.epub"),
+                is_dir: false,
+                is_parent: false,
                 pct: Some(25),
+                finished: false,
                 last_opened: 100,
                 protected: false,
             },
@@ -1866,13 +2621,11 @@ mod tests {
     fn quick_menu_goto_jump_history_search_and_rsvp() {
         let mut app = test_app_with_book();
 
-        // Enter opens Quick Menu, z closes
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.mode, ScreenMode::QuickMenu);
         app.handle_key(key(KeyCode::Char('z')));
         assert_eq!(app.mode, ScreenMode::Reader);
 
-        // Go-to percentage & Backspace jump-back history
         app.handle_key(key(KeyCode::Char(':')));
         assert_eq!(app.mode, ScreenMode::Goto);
         for c in "50%".chars() {
@@ -1884,21 +2637,19 @@ mod tests {
         app.handle_key(key(KeyCode::Backspace));
         assert_eq!(app.current_page, 0);
 
-        // Search in book with diamond browse mode
         app.handle_key(key(KeyCode::Char('/')));
         assert_eq!(app.mode, ScreenMode::Search);
         for ch in "Paragraph".chars() {
             app.handle_key(key(KeyCode::Char(ch)));
         }
         assert!(app.search_matches.len() > 1);
-        app.handle_key(key(KeyCode::Enter)); // switch to browse mode
+        app.handle_key(key(KeyCode::Enter));
         assert!(!app.search_typing);
         app.handle_key(key(KeyCode::Char('x')));
         assert_eq!(app.search_selected, 1);
         app.handle_key(key(KeyCode::Char('c')));
         assert_eq!(app.mode, ScreenMode::Reader);
 
-        // RSVP mode updates config.wpm directly
         app.handle_key(key(KeyCode::Char('r')));
         assert_eq!(app.mode, ScreenMode::Rsvp);
         let orig_wpm = app.config.wpm;
@@ -1909,7 +2660,6 @@ mod tests {
         app.handle_key(key(KeyCode::Char('r')));
         assert_eq!(app.mode, ScreenMode::Reader);
 
-        // Margins, compact paragraphs, zen mode, and Help from Library
         let old_margin = app.config.margin;
         app.handle_key(key(KeyCode::Char('M')));
         assert_ne!(app.config.margin, old_margin);
@@ -1951,21 +2701,20 @@ mod tests {
             .join(" ");
         let book = Book {
             title: "Resume Test".to_string(),
+            author: String::new(),
             path: PathBuf::from("/tmp/zread_resume_test.epub"),
             chapters: vec![Chapter {
                 title: "C1".to_string(),
                 paragraphs: vec![Paragraph::body(long_para)],
             }],
+            footnotes: HashMap::new(),
         };
         app.book = Some(book);
         app.repaginate(40, 10, None);
         app.current_page = 3;
         let expected_anchor = app.current_anchor().unwrap_or((0, 0, 0));
         assert!(expected_anchor.2 > 0);
-        let book_path = app
-            .book
-            .as_ref()
-            .map_or_default(|b| b.path.clone());
+        let book_path = app.book.as_ref().map_or_default(|b| b.path.clone());
         app.state.set_progress(
             &book_path,
             expected_anchor.0,

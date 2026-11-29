@@ -1,11 +1,11 @@
 use crate::app::{App, ScreenMode};
-use crate::book::ParaKind;
+use crate::book::{ParaKind, SpanStyle};
 use crate::layout::PageLine;
 use crate::theme::Theme;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -34,6 +34,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             draw_reader(frame, app, area);
             draw_bookmarks(frame, app, area);
         }
+        ScreenMode::Footnotes => {
+            draw_reader(frame, app, area);
+            draw_footnotes(frame, app, area);
+        }
         ScreenMode::Goto => {
             draw_reader(frame, app, area);
             draw_goto(frame, app, area);
@@ -41,6 +45,22 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         ScreenMode::Note => {
             draw_reader(frame, app, area);
             draw_note(frame, app, area);
+        }
+        ScreenMode::NotesView => {
+            draw_reader(frame, app, area);
+            draw_notes_view(frame, app, area);
+        }
+        ScreenMode::Dict => {
+            draw_reader(frame, app, area);
+            draw_dict(frame, app, area);
+        }
+        ScreenMode::Stats => {
+            if app.stats_return_mode == ScreenMode::Library {
+                draw_library(frame, app, area);
+            } else {
+                draw_reader(frame, app, area);
+            }
+            draw_stats(frame, app, area);
         }
         ScreenMode::Search => {
             draw_reader(frame, app, area);
@@ -87,31 +107,58 @@ fn draw_library(frame: &mut Frame, app: &App, area: Rect) {
         ])
         .areas(area);
 
-    let sort_tag = if app.config.sort_by_recent {
-        "Recent"
-    } else {
-        "A-Z"
-    };
-    let header = Paragraph::new(Line::from(vec![
-        Span::styled(
-            " zread ",
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!(
-                "· {} books · {sort_tag} · {}p",
-                app.library.len(),
-                app.state.pages_read
+    let header_line = if app.lib_filtering || !app.lib_filter.is_empty() {
+        let cursor = if app.lib_filtering { "_" } else { "" };
+        Line::from(vec![
+            Span::styled(
+                " Filter: ",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Style::default().fg(theme.muted),
-        ),
-    ]));
-    frame.render_widget(header, header_area);
+            Span::styled(
+                format!("{}{}", app.lib_filter, cursor),
+                Style::default().fg(theme.fg),
+            ),
+            Span::styled(
+                format!(" ({})", app.library.len()),
+                Style::default().fg(theme.muted),
+            ),
+        ])
+    } else {
+        let sort_tag = if app.config.sort_by_recent {
+            "Recent"
+        } else {
+            "A-Z"
+        };
+        let sub = app
+            .lib_subdir
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map_or_else(String::new, |s| format!("/{s}"));
+        Line::from(vec![
+            Span::styled(
+                format!(" zread{sub} "),
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("· {} · {sort_tag} · {}p", app.library.len(), app.state.pages_read),
+                Style::default().fg(theme.muted),
+            ),
+        ])
+    };
+    frame.render_widget(Paragraph::new(header_line), header_area);
 
     if app.library.is_empty() {
-        let empty = Paragraph::new("No .epub/.md/.txt files\nPress g (online) or u (Wi-Fi upload)")
+        let msg = if app.lib_filter.is_empty() {
+            "No books here\nPress g (online) or u (Wi-Fi upload)"
+        } else {
+            "No matching books (Esc to clear filter)"
+        };
+        let empty = Paragraph::new(msg)
             .style(Style::default().fg(theme.muted))
             .alignment(Alignment::Center);
         frame.render_widget(empty, body_area);
@@ -121,26 +168,46 @@ fn draw_library(frame: &mut Frame, app: &App, area: Rect) {
             .library
             .iter()
             .map(|entry| {
-                let mark = if entry.protected {
+                let mark = if entry.is_dir {
+                    "/"
+                } else if entry.finished {
+                    "✓"
+                } else if entry.protected {
                     "!"
                 } else if entry.pct.is_some() {
                     "*"
                 } else {
                     " "
                 };
-                let pct_str = entry
-                    .pct
-                    .map_or_else(String::new, |p| format!(" {p:>3}%"));
+                let right_tag = if entry.is_dir {
+                    String::new()
+                } else if entry.finished {
+                    " DONE".to_string()
+                } else {
+                    entry.pct.map_or_else(String::new, |p| format!(" {p:>3}%"))
+                };
                 let prefix = format!("{mark}[{}] ", entry.ext);
+                let label_raw = if !entry.author.is_empty() && !entry.is_dir && avail_w >= 46 {
+                    format!("{} - {}", entry.name, entry.author)
+                } else {
+                    entry.name.clone()
+                };
                 let name_max = avail_w
-                    .saturating_sub(UnicodeWidthStr::width(prefix.as_str()) + pct_str.len() + 2);
-                let display_name = truncate_with_ellipsis(&entry.name, name_max);
+                    .saturating_sub(UnicodeWidthStr::width(prefix.as_str()) + right_tag.len() + 2);
+                let display_name = truncate_with_ellipsis(&label_raw, name_max);
                 let mut spans = vec![
-                    Span::styled(prefix, Style::default().fg(theme.muted)),
+                    Span::styled(
+                        prefix,
+                        Style::default().fg(if entry.is_dir {
+                            theme.accent
+                        } else {
+                            theme.muted
+                        }),
+                    ),
                     Span::styled(display_name, Style::default().fg(theme.fg)),
                 ];
-                if !pct_str.is_empty() {
-                    spans.push(Span::styled(pct_str, Style::default().fg(theme.accent)));
+                if !right_tag.is_empty() {
+                    spans.push(Span::styled(right_tag, Style::default().fg(theme.accent)));
                 }
                 ListItem::new(Line::from(spans))
             })
@@ -160,10 +227,12 @@ fn draw_library(frame: &mut Frame, app: &App, area: Rect) {
         frame.render_stateful_widget(list, body_area, &mut list_state);
     }
 
-    let default_status = if area.width >= 48 {
-        " c:open g:online u:web s:sort d:del v:theme ?:help".to_string()
+    let default_status = if app.lib_filtering {
+        " Type to filter · Enter:done · Esc:clear".to_string()
+    } else if area.width >= 50 {
+        " c:open /:find g:get u:web i:stats s:sort ?:help".to_string()
     } else {
-        " c:open g:get u:web s:sort ?:help".to_string()
+        " c:open /:find g:get u:web ?:help".to_string()
     };
     let footer = Paragraph::new(status_bar_text(app, default_status))
         .style(Style::default().bg(theme.status_bg).fg(theme.status_fg));
@@ -198,7 +267,7 @@ fn render_page_lines(frame: &mut Frame, page_lines: &[PageLine], theme: Theme, t
     let lines: Vec<Line> = page_lines
         .iter()
         .map(|l| {
-            let style = match l.kind {
+            let base = match l.kind {
                 ParaKind::Heading => Style::default()
                     .fg(theme.accent)
                     .add_modifier(Modifier::BOLD),
@@ -210,7 +279,25 @@ fn render_page_lines(frame: &mut Frame, page_lines: &[PageLine], theme: Theme, t
                     .add_modifier(Modifier::ITALIC),
                 ParaKind::Body | ParaKind::ListItem => Style::default().fg(theme.fg),
             };
-            Line::from(Span::styled(l.text.as_str(), style))
+            if l.spans.is_empty() {
+                return Line::from(Span::styled(l.text.as_str(), base));
+            }
+            let spans: Vec<Span> = l
+                .spans
+                .iter()
+                .map(|s| {
+                    let st = match s.style {
+                        SpanStyle::Normal => base,
+                        SpanStyle::Italic => base.add_modifier(Modifier::ITALIC),
+                        SpanStyle::Bold => base.add_modifier(Modifier::BOLD),
+                        SpanStyle::BoldItalic => {
+                            base.add_modifier(Modifier::BOLD | Modifier::ITALIC)
+                        }
+                    };
+                    Span::styled(s.text.as_str(), st)
+                })
+                .collect();
+            Line::from(spans)
         })
         .collect();
     frame.render_widget(Paragraph::new(lines), text_area);
@@ -272,7 +359,12 @@ fn draw_reader(frame: &mut Frame, app: &App, area: Rect) {
             } else {
                 ""
             };
-            let right_label = format!(" {bm_mark}{pct}% ");
+            let fn_mark = if app.current_page_footnotes().is_empty() {
+                ""
+            } else {
+                "[fn] "
+            };
+            let right_label = format!(" {fn_mark}{bm_mark}{pct}% ");
             let right_w = UnicodeWidthStr::width(right_label.as_str());
             let max_title_w = (header_area.width as usize).saturating_sub(right_w + 2);
             let title_str = truncate_with_ellipsis(&book.title, max_title_w);
@@ -287,36 +379,55 @@ fn draw_reader(frame: &mut Frame, app: &App, area: Rect) {
 
             render_page_lines(frame, &page.lines, theme, text_area);
 
-            let ch_num = page.start_chapter + 1;
-            let ch_rem = app.chapter_pages_remaining();
-            let info = if footer_area.width >= 50 {
-                format!(
-                    "Ch{} (-{}p) {}/{} Ent:menu ?:help",
-                    ch_num,
-                    ch_rem,
-                    app.current_page + 1,
-                    total_pages
-                )
+            let default_status = if app.auto_turn_active {
+                if app.auto_turn_paused {
+                    format!(
+                        " [AUTO PAUSED] {}/{} · Spc:go +/-:{}s A:off",
+                        app.current_page + 1,
+                        total_pages,
+                        app.config.auto_turn_secs
+                    )
+                } else {
+                    format!(
+                        " [AUTO {}s] {}/{} · Spc:pause +/-:spd A:off",
+                        app.auto_turn_remaining_secs(),
+                        app.current_page + 1,
+                        total_pages
+                    )
+                }
             } else {
-                format!(
-                    "Ch{} {}/{} Ent:menu",
-                    ch_num,
-                    app.current_page + 1,
-                    total_pages
-                )
-            };
-            let info_w = UnicodeWidthStr::width(info.as_str());
-            let bar_w = (footer_area.width as usize).saturating_sub(info_w + 3);
-            let default_status = if bar_w >= 5 {
-                let filled = ((app.current_page + 1) * bar_w) / total_pages;
-                let bar = format!(
-                    "{}{}",
-                    "━".repeat(filled),
-                    "─".repeat(bar_w.saturating_sub(filled))
-                );
-                format!(" {bar} {info}")
-            } else {
-                format!(" {info}")
+                let ch_num = page.start_chapter + 1;
+                let ch_min = app.chapter_minutes_left();
+                let info = if footer_area.width >= 52 {
+                    format!(
+                        "Ch{} (~{}m) {}/{} Ent:menu ?:help",
+                        ch_num,
+                        ch_min,
+                        app.current_page + 1,
+                        total_pages
+                    )
+                } else {
+                    format!(
+                        "Ch{} {}/{} ~{}m",
+                        ch_num,
+                        app.current_page + 1,
+                        total_pages,
+                        ch_min
+                    )
+                };
+                let info_w = UnicodeWidthStr::width(info.as_str());
+                let bar_w = (footer_area.width as usize).saturating_sub(info_w + 3);
+                if bar_w >= 5 {
+                    let filled = ((app.current_page + 1) * bar_w) / total_pages;
+                    let bar = format!(
+                        "{}{}",
+                        "━".repeat(filled),
+                        "─".repeat(bar_w.saturating_sub(filled))
+                    );
+                    format!(" {bar} {info}")
+                } else {
+                    format!(" {info}")
+                }
             };
             let footer = Paragraph::new(status_bar_text(app, default_status))
                 .style(Style::default().bg(theme.status_bg).fg(theme.status_fg));
@@ -327,17 +438,23 @@ fn draw_reader(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_quick_menu(frame: &mut Frame, app: &App, area: Rect) {
     let theme = app.theme();
-    let popup = centered_rect(86, 86, area);
+    let popup = centered_rect(88, 88, area);
     frame.render_widget(Clear, popup);
 
     let bm_count = app
         .book
         .as_ref()
         .map_or(0, |b| app.state.get_bookmarks(&b.path).len());
+    let fn_count = app.current_page_footnotes().len();
     let bm_action = if app.is_current_page_bookmarked() {
         "Remove Bookmark"
     } else {
         "Add Bookmark"
+    };
+    let auto_label = if app.auto_turn_active {
+        format!("Auto-Turn: ON ({}s)", app.config.auto_turn_secs)
+    } else {
+        format!("Auto-Turn: Off ({}s)", app.config.auto_turn_secs)
     };
     let para_mode = if app.config.compact_paragraphs {
         "Compact"
@@ -350,10 +467,15 @@ fn draw_quick_menu(frame: &mut Frame, app: &App, area: Rect) {
         "Table of Contents".to_string(),
         bm_action.to_string(),
         format!("Bookmarks ({bm_count})"),
+        format!("Footnotes ({fn_count})"),
         "Go to Page / %".to_string(),
         "Search in Book".to_string(),
+        "Dictionary Lookup".to_string(),
         "Add Quick Note".to_string(),
+        "View Book Notes".to_string(),
         format!("RSVP Speed-Read ({} WPM)", app.config.wpm),
+        auto_label,
+        "Reading Stats".to_string(),
         format!("Margins: {}", app.margin_label()),
         format!("Paragraphs: {para_mode}"),
         format!("Zen Mode: {zen_mode}"),
@@ -388,6 +510,268 @@ fn draw_quick_menu(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_stateful_widget(list, popup, &mut state);
 }
 
+fn draw_footnotes(frame: &mut Frame, app: &mut App, area: Rect) {
+    let theme = app.theme();
+    let popup = centered_rect(92, 72, area);
+    frame.render_widget(Clear, popup);
+
+    let fns = app.current_page_footnotes();
+    let mut lines: Vec<Line> = Vec::new();
+    for (idx, (id, txt)) in fns.iter().enumerate() {
+        lines.push(Line::from(Span::styled(
+            format!("[{}] ({id})", idx + 1),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(Span::styled(
+            txt.as_str(),
+            Style::default().fg(theme.fg),
+        )));
+        lines.push(Line::from(""));
+    }
+    let max_scroll = lines
+        .len()
+        .saturating_sub(popup.height.saturating_sub(2) as usize);
+    app.fn_scroll = app.fn_scroll.min(max_scroll);
+
+    let widget = Paragraph::new(lines)
+        .wrap(Wrap { trim: true })
+        .scroll((app.fn_scroll as u16, 0))
+        .block(
+            Block::default()
+                .title(" Footnotes ")
+                .title_bottom(" f/x:scroll z/F:close ")
+                .borders(ratatui::widgets::Borders::ALL)
+                .style(Style::default().bg(theme.bg).fg(theme.accent)),
+        );
+    frame.render_widget(widget, popup);
+}
+
+fn draw_notes_view(frame: &mut Frame, app: &App, area: Rect) {
+    let theme = app.theme();
+    let popup = centered_rect(94, 82, area);
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .title(" Book Notes ")
+        .title_bottom(" f/x:nav n:add d:del z:back ")
+        .borders(ratatui::widgets::Borders::ALL)
+        .style(Style::default().bg(theme.bg).fg(theme.accent));
+
+    if app.notes_lines.is_empty() {
+        let empty = Paragraph::new("No notes for this book yet.\nPress 'n' to add one.")
+            .block(block)
+            .style(Style::default().fg(theme.muted))
+            .alignment(Alignment::Center);
+        frame.render_widget(empty, popup);
+        return;
+    }
+
+    let max_w = (popup.width as usize).saturating_sub(4);
+    let items: Vec<ListItem> = app
+        .notes_lines
+        .iter()
+        .map(|l| {
+            ListItem::new(Span::styled(
+                truncate_with_ellipsis(l, max_w),
+                Style::default().fg(theme.fg),
+            ))
+        })
+        .collect();
+    let list = List::new(items).block(block).highlight_style(
+        Style::default()
+            .bg(theme.status_bg)
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD),
+    );
+    let mut state = ListState::default();
+    state.select(Some(app.notes_selected));
+    frame.render_stateful_widget(list, popup, &mut state);
+}
+
+fn draw_dict(frame: &mut Frame, app: &App, area: Rect) {
+    let theme = app.theme();
+    let popup = centered_rect(94, 82, area);
+    frame.render_widget(Clear, popup);
+
+    if app.dict_busy {
+        let widget = Paragraph::new("Looking up definition...\n(Esc to cancel)")
+            .alignment(Alignment::Center)
+            .block(
+                Block::default()
+                    .title(" Dictionary ")
+                    .borders(ratatui::widgets::Borders::ALL)
+                    .style(Style::default().bg(theme.bg).fg(theme.accent)),
+            )
+            .style(Style::default().fg(theme.accent));
+        frame.render_widget(widget, popup);
+        return;
+    }
+
+    if let Some(res) = &app.dict_result {
+        let lines = match res {
+            Ok(entry) => {
+                let mut v = vec![Line::from(vec![
+                    Span::styled(
+                        &entry.word,
+                        Style::default()
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" {} [{}]", entry.phonetic, entry.source),
+                        Style::default().fg(theme.muted),
+                    ),
+                ])];
+                for (i, d) in entry.definitions.iter().enumerate() {
+                    v.push(Line::from(Span::styled(
+                        format!("{}. {d}", i + 1),
+                        Style::default().fg(theme.fg),
+                    )));
+                }
+                v
+            }
+            Err(e) => vec![Line::from(Span::styled(
+                e.as_str(),
+                Style::default().fg(theme.muted),
+            ))],
+        };
+        let widget = Paragraph::new(lines).wrap(Wrap { trim: true }).block(
+            Block::default()
+                .title(" Definition ")
+                .title_bottom(" z/Enter:back ")
+                .borders(ratatui::widgets::Borders::ALL)
+                .style(Style::default().bg(theme.bg).fg(theme.accent)),
+        );
+        frame.render_widget(widget, popup);
+        return;
+    }
+
+    if app.dict_typing {
+        let widget = Paragraph::new(format!("{}_", app.dict_query))
+            .alignment(Alignment::Center)
+            .block(
+                Block::default()
+                    .title(" Lookup Word ")
+                    .title_bottom(" Enter:define Esc:back ")
+                    .borders(ratatui::widgets::Borders::ALL)
+                    .style(Style::default().bg(theme.bg).fg(theme.accent)),
+            )
+            .style(Style::default().fg(theme.fg));
+        frame.render_widget(widget, popup);
+        return;
+    }
+
+    let items: Vec<ListItem> = app
+        .dict_words
+        .iter()
+        .map(|w| ListItem::new(Span::styled(w.as_str(), Style::default().fg(theme.fg))))
+        .collect();
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .title(" Pick Word (Page) ")
+                .title_bottom(" f/x:pick c:def /:type z:back ")
+                .borders(ratatui::widgets::Borders::ALL)
+                .style(Style::default().bg(theme.bg).fg(theme.accent)),
+        )
+        .highlight_style(
+            Style::default()
+                .bg(theme.status_bg)
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        );
+    let mut state = ListState::default();
+    if !app.dict_words.is_empty() {
+        state.select(Some(app.dict_selected));
+    }
+    frame.render_stateful_widget(list, popup, &mut state);
+}
+
+fn format_duration_mins(total_secs: u64) -> String {
+    let mins = total_secs / 60;
+    if mins >= 60 {
+        format!("{}h {}m", mins / 60, mins % 60)
+    } else if mins > 0 {
+        format!("{mins}m")
+    } else {
+        format!("{total_secs}s")
+    }
+}
+
+fn draw_stats(frame: &mut Frame, app: &App, area: Rect) {
+    let theme = app.theme();
+    let popup = centered_rect(90, 82, area);
+    frame.render_widget(Clear, popup);
+
+    let st = &app.state.stats;
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!(
+                "Streak: {} day(s) · Finished: {} book(s)",
+                st.streak_days,
+                app.state.finished.len()
+            ),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(format!(
+            "Today: {}p · {}",
+            st.today_pages,
+            format_duration_mins(st.today_secs)
+        )),
+        Line::from(format!(
+            "All-time: {}p · {}",
+            app.state.pages_read,
+            format_duration_mins(st.total_reading_secs)
+        )),
+    ];
+
+    if let (Some(book), Some(pag)) = (&app.book, &app.paginated) {
+        let ch_m = app.chapter_minutes_left();
+        let bk_m = app.book_minutes_left();
+        let bk_eta = if bk_m >= 60 {
+            format!("{}h {}m", bk_m / 60, bk_m % 60)
+        } else {
+            format!("{bk_m}m")
+        };
+        lines.push(Line::from(""));
+        let title_with_author = if book.author.is_empty() {
+            book.title.clone()
+        } else {
+            format!("{} — {}", book.title, book.author)
+        };
+        lines.push(Line::from(Span::styled(
+            truncate_with_ellipsis(&title_with_author, popup.width.saturating_sub(4) as usize),
+            Style::default().fg(theme.accent),
+        )));
+        lines.push(Line::from(format!(
+            "Page {}/{} ({}%) · {}p left in ch",
+            app.current_page + 1,
+            pag.pages.len().max(1),
+            app.current_pct(),
+            app.chapter_pages_remaining()
+        )));
+        lines.push(Line::from(format!(
+            "Est. left @ {} WPM: ~{ch_m}m ch · ~{bk_eta} book",
+            app.config.wpm
+        )));
+    }
+
+    let widget = Paragraph::new(lines)
+        .wrap(Wrap { trim: true })
+        .block(
+            Block::default()
+                .title(" Reading Stats ")
+                .title_bottom(" z/i/Enter:close ")
+                .borders(ratatui::widgets::Borders::ALL)
+                .style(Style::default().bg(theme.bg).fg(theme.fg)),
+        );
+    frame.render_widget(widget, popup);
+}
+
 fn draw_goto(frame: &mut Frame, app: &App, area: Rect) {
     let theme = app.theme();
     let popup = centered_rect(84, 42, area);
@@ -411,7 +795,7 @@ fn draw_goto(frame: &mut Frame, app: &App, area: Rect) {
         .block(
             Block::default()
                 .title(" Go To ")
-                .title_bottom(" Enter:jump Esc:cancel ")
+                .title_bottom(" Enter:jump z/Esc:cancel ")
                 .borders(ratatui::widgets::Borders::ALL)
                 .style(Style::default().bg(theme.bg).fg(theme.accent)),
         );
@@ -455,7 +839,7 @@ fn draw_note(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Clear, popup);
 
     let widget = Paragraph::new(format!("{}_", app.note_buf))
-        .wrap(ratatui::widgets::Wrap { trim: false })
+        .wrap(Wrap { trim: false })
         .block(
             Block::default()
                 .title(" Quick Note (~/Books/Notes) ")
@@ -496,14 +880,12 @@ fn draw_bookmarks(frame: &mut Frame, app: &App, area: Rect) {
         .map(|bm| ListItem::new(Span::styled(&bm.label, Style::default().fg(theme.fg))))
         .collect();
 
-    let list = List::new(items)
-        .block(block)
-        .highlight_style(
-            Style::default()
-                .bg(theme.status_bg)
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        );
+    let list = List::new(items).block(block).highlight_style(
+        Style::default()
+            .bg(theme.status_bg)
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD),
+    );
 
     let mut state = ListState::default();
     state.select(Some(app.bm_selected));
@@ -647,6 +1029,55 @@ fn draw_catalog(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_upload(frame: &mut Frame, app: &App, area: Rect) {
     let theme = app.theme();
+    let url = app
+        .upload_server
+        .as_ref()
+        .map_or("(stopped)", |s| s.url.as_str());
+
+    // Compact QR view maximizes vertical room so a 25x25 QR (14 half-block rows) scans cleanly.
+    if app.upload_show_qr && !app.upload_qr.is_empty() && area.height as usize >= app.upload_qr.len() {
+        let qr_w = app.upload_qr.first().map_or(27, |l| l.chars().count()) as u16;
+        if area.width >= qr_w + 18 {
+            let [left, right] = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Length(qr_w + 2), Constraint::Min(12)])
+                .areas(area);
+            let qr_lines: Vec<Line> = app
+                .upload_qr
+                .iter()
+                .map(|r| {
+                    Line::from(Span::styled(
+                        r.as_str(),
+                        Style::default()
+                            .fg(ratatui::style::Color::White)
+                            .bg(ratatui::style::Color::Black),
+                    ))
+                })
+                .collect();
+            frame.render_widget(Paragraph::new(qr_lines).alignment(Alignment::Center), left);
+
+            let mut info = vec![
+                Line::from(Span::styled(
+                    "Wi-Fi Portal",
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(url, Style::default().fg(theme.fg))),
+                Line::from(""),
+                Line::from(Span::styled("Spc:log z:stop", Style::default().fg(theme.muted))),
+            ];
+            for ev in app.upload_log.iter().rev().take(4) {
+                info.push(Line::from(Span::styled(
+                    ev.as_str(),
+                    Style::default().fg(theme.accent),
+                )));
+            }
+            frame.render_widget(Paragraph::new(info).wrap(Wrap { trim: true }), right);
+            return;
+        }
+    }
+
     let [header_area, body_area, footer_area] = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -658,7 +1089,7 @@ fn draw_upload(frame: &mut Frame, app: &App, area: Rect) {
 
     frame.render_widget(
         Paragraph::new(Span::styled(
-            " Wi-Fi Upload Portal ",
+            " Wi-Fi Upload & Settings Portal ",
             Style::default()
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
@@ -666,10 +1097,6 @@ fn draw_upload(frame: &mut Frame, app: &App, area: Rect) {
         header_area,
     );
 
-    let url = app
-        .upload_server
-        .as_ref()
-        .map_or("(stopped)", |s| s.url.as_str());
     let mut lines = vec![
         Line::from(Span::styled(
             "Open in your browser:",
@@ -685,7 +1112,7 @@ fn draw_upload(frame: &mut Frame, app: &App, area: Rect) {
     ];
     if app.upload_log.is_empty() {
         lines.push(Line::from(Span::styled(
-            "Waiting for .epub / .md / .txt uploads...",
+            "Upload .epub/.fb2/.html/.md/.txt, download notes, or edit settings.",
             Style::default().fg(theme.muted),
         )));
     } else {
@@ -698,14 +1125,16 @@ fn draw_upload(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     frame.render_widget(
-        Paragraph::new(lines).alignment(Alignment::Center),
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: true })
+            .alignment(Alignment::Center),
         body_area,
     );
 
     frame.render_widget(
         Paragraph::new(status_bar_text(
             app,
-            " z / Esc / Enter : Stop portal & return".to_string(),
+            " Spc:QR/log · z/Esc/Enter:stop portal".to_string(),
         ))
         .style(Style::default().bg(theme.status_bg).fg(theme.status_fg)),
         footer_area,
@@ -796,7 +1225,11 @@ fn draw_help(frame: &mut Frame, app: &mut App, area: Rect) {
         Line::from(" [ / ]         : Prev / Next chapter"),
         Line::from(" g/G/Home/End  : First / Last page"),
         Line::from(" m/5 / b       : Toggle / Manage marks"),
+        Line::from(" F             : View page footnotes"),
+        Line::from(" D             : Dictionary lookup"),
+        Line::from(" A             : Toggle Auto-Page-Turn"),
         Line::from(" N             : Add quick note"),
+        Line::from(" i             : Reading stats & ETA"),
         Line::from(" / / 6         : Search in book"),
         Line::from(" r / 7         : RSVP speed-read"),
         Line::from(" v             : Cycle color theme"),
@@ -809,9 +1242,12 @@ fn draw_help(frame: &mut Frame, app: &mut App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(" f/x           : Move selection"),
-        Line::from(" c/Enter/4     : Open / Download book"),
+        Line::from(" c/Enter/4     : Open book / folder"),
+        Line::from(" /             : Filter library live"),
         Line::from(" g / 5         : Online catalog (SE/PG)"),
-        Line::from(" u             : Wi-Fi upload portal"),
+        Line::from(" u             : Wi-Fi portal + QR code"),
+        Line::from(" F / h         : Mark done / Hide done"),
+        Line::from(" i             : Reading stats"),
         Line::from(" s             : Sort Recent / A-Z"),
         Line::from(" d / 6         : Delete book"),
         Line::from(" v / 7         : Cycle color theme"),
@@ -827,8 +1263,7 @@ fn draw_help(frame: &mut Frame, app: &mut App, area: Rect) {
         Line::from(" f/x or +/-    : RSVP WPM (+/- 20)"),
         Line::from(" z / c         : RSVP skip -/+10 words"),
         Line::from(" z / Esc       : Back out of overlay"),
-        Line::from(" Hold Esc (3s) : Save & Quit"),
-        Line::from(" Q / Ctrl-C    : Save & Quit now"),
+        Line::from(" Hold Esc / Q  : Save & Quit"),
     ];
 
     let max_scroll = help_lines
@@ -891,7 +1326,6 @@ fn draw_rsvp(frame: &mut Frame, app: &App, area: Rect) {
         .iter()
         .collect();
 
-    // Pin the ORP focal character to a fixed horizontal column so eyes never jump.
     let pivot_col = ((word_area.width as usize) * 2 / 5).max(4);
     let prefix_w = UnicodeWidthStr::width(prefix.as_str());
     let left_pad = pivot_col.saturating_sub(prefix_w);
@@ -964,31 +1398,43 @@ mod tests {
     use super::*;
     use crate::book::{Book, Chapter, Paragraph};
     use crate::config::Config;
+    use crate::qr::QrCode;
     use crate::state::AppState;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
+    use std::collections::HashMap;
     use std::path::PathBuf;
 
     #[test]
     fn render_all_screens_across_tiny_cardputer_and_desktop_sizes() {
         let mut app = App::new_in_memory(Config::default(), AppState::default());
+        let mut footnotes = HashMap::new();
+        footnotes.insert("fn1".to_string(), "Footnote explanation text.".to_string());
+        let mut first_para = Paragraph::new(ParaKind::Heading, "The Raven");
+        first_para.footnotes = vec!["fn1".to_string()];
         app.book = Some(Book {
             title: "日本語テスト — Poe's Complete Works 📖".to_string(),
+            author: "Edgar Allan Poe".to_string(),
             path: PathBuf::from("/tmp/zread_ui_test.epub"),
             chapters: vec![Chapter {
                 title: "Chapter 1".to_string(),
                 paragraphs: vec![
-                    Paragraph::new(ParaKind::Heading, "The Raven"),
+                    first_para,
                     Paragraph::new(ParaKind::Verse, "Once upon a midnight\nWhile I pondered"),
                     Paragraph::new(ParaKind::Quote, "Nevermore"),
                     Paragraph::new(ParaKind::ListItem, "First item"),
                     Paragraph::body("Regular body paragraph with enough text to wrap."),
                 ],
             }],
+            footnotes,
         });
         app.rsvp_words = vec![("supercalifragilistic".to_string(), 0, 0, 0)];
         app.search_query = "never".to_string();
         app.search_matches = vec![(0, "Nevermore".to_string())];
+        app.dict_words = vec!["midnight".to_string(), "nevermore".to_string()];
+        app.notes_lines = vec!["**Ch 1 (10%):** Great opening".to_string()];
+        app.upload_qr = QrCode::encode("http://10.0.0.35:8080")
+            .map_or_default(|q| q.to_half_block_lines());
 
         let modes = [
             ScreenMode::Library,
@@ -996,8 +1442,12 @@ mod tests {
             ScreenMode::QuickMenu,
             ScreenMode::Toc,
             ScreenMode::Bookmarks,
+            ScreenMode::Footnotes,
             ScreenMode::Goto,
             ScreenMode::Note,
+            ScreenMode::NotesView,
+            ScreenMode::Dict,
+            ScreenMode::Stats,
             ScreenMode::Search,
             ScreenMode::Catalog,
             ScreenMode::Upload,
@@ -1011,10 +1461,9 @@ mod tests {
             if let Ok(mut term) = Terminal::new(backend) {
                 for &mode in &modes {
                     app.mode = mode;
-                    app.help_scroll = 999; // verify draw_help clamps without panic
+                    app.help_scroll = 999;
                     assert!(term.draw(|f| draw(f, &mut app)).is_ok());
                 }
-                // Also render Zen mode with active toast
                 app.config.zen_mode = true;
                 app.mode = ScreenMode::Reader;
                 app.set_toast("Bookmarked!");

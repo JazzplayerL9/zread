@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -24,6 +24,55 @@ pub struct Bookmark {
     pub label: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BookMeta {
+    pub title: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub mtime: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReadingStats {
+    #[serde(default)]
+    pub total_reading_secs: u64,
+    #[serde(default)]
+    pub today_day: u64,
+    #[serde(default)]
+    pub today_pages: u64,
+    #[serde(default)]
+    pub today_secs: u64,
+    #[serde(default)]
+    pub streak_days: u32,
+    #[serde(default)]
+    pub last_read_day: u64,
+}
+
+impl ReadingStats {
+    pub fn record_activity(&mut self, pages_delta: u64, secs_delta: u64) {
+        let day = unix_now() / 86_400;
+        if self.today_day != day {
+            self.today_day = day;
+            self.today_pages = 0;
+            self.today_secs = 0;
+        }
+        if pages_delta > 0 || secs_delta > 0 {
+            if self.last_read_day == 0 {
+                self.streak_days = 1;
+            } else if day == self.last_read_day + 1 {
+                self.streak_days = self.streak_days.saturating_add(1);
+            } else if day > self.last_read_day + 1 {
+                self.streak_days = 1;
+            }
+            self.last_read_day = day;
+        }
+        self.today_pages = self.today_pages.saturating_add(pages_delta);
+        self.today_secs = self.today_secs.saturating_add(secs_delta);
+        self.total_reading_secs = self.total_reading_secs.saturating_add(secs_delta);
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppState {
     #[serde(default)]
@@ -33,6 +82,12 @@ pub struct AppState {
     pub progress: HashMap<String, BookProgress>,
     #[serde(default)]
     pub bookmarks: HashMap<String, Vec<Bookmark>>,
+    #[serde(default)]
+    pub metadata: HashMap<String, BookMeta>,
+    #[serde(default)]
+    pub finished: HashSet<String>,
+    #[serde(default)]
+    pub stats: ReadingStats,
 }
 
 fn unix_now() -> u64 {
@@ -86,13 +141,17 @@ impl AppState {
     ) {
         let key = book_path.to_string_lossy().to_string();
         self.last_book = Some(key.clone());
+        let clamped_pct = pct.min(100);
+        if clamped_pct == 100 {
+            self.finished.insert(key.clone());
+        }
         self.progress.insert(
             key,
             BookProgress {
                 chapter,
                 para,
                 char_offset,
-                pct: pct.min(100),
+                pct: clamped_pct,
                 last_opened: unix_now(),
             },
         );
@@ -103,6 +162,22 @@ impl AppState {
         self.last_book = Some(key.clone());
         let entry = self.progress.entry(key).or_default();
         entry.last_opened = unix_now();
+    }
+
+    pub fn is_finished(&self, book_path: &Path) -> bool {
+        let key = book_path.to_string_lossy().to_string();
+        self.finished.contains(&key)
+    }
+
+    pub fn toggle_finished(&mut self, book_path: &Path) -> bool {
+        let key = book_path.to_string_lossy().to_string();
+        if self.finished.contains(&key) {
+            self.finished.remove(&key);
+            false
+        } else {
+            self.finished.insert(key);
+            true
+        }
     }
 
     pub fn get_bookmarks(&self, book_path: &Path) -> &[Bookmark] {
@@ -122,9 +197,6 @@ impl AppState {
         })
     }
 
-    /// Adds a bookmark at `start` if none falls within `[start, end_exclusive)`,
-    /// or removes the first bookmark within `[start, end_exclusive)`.
-    /// Returns `true` if added, `false` if removed.
     pub fn toggle_bookmark_in_range(
         &mut self,
         book_path: &Path,
@@ -166,7 +238,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn progress_and_bookmark_toggle_and_bounds() {
+    fn progress_stats_finished_and_bookmark_toggle() {
         let mut state = AppState::default();
         let path = PathBuf::from("/tmp/sample.epub");
         state.set_progress(&path, 2, 7, 42, 65);
@@ -176,6 +248,15 @@ mod tests {
             (2, 7, 42, 65)
         );
         assert!(prog.last_opened > 0);
+        assert!(!state.is_finished(&path));
+        assert!(state.toggle_finished(&path));
+        assert!(state.is_finished(&path));
+        assert!(!state.toggle_finished(&path));
+
+        state.stats.record_activity(3, 120);
+        assert_eq!(state.stats.today_pages, 3);
+        assert_eq!(state.stats.total_reading_secs, 120);
+        assert_eq!(state.stats.streak_days, 1);
 
         let legacy: BookProgress =
             serde_json::from_str(r#"{"chapter":1,"para":5}"#).unwrap_or_default();
@@ -184,17 +265,36 @@ mod tests {
             (1, 5, 0, 0)
         );
 
-        assert!(state.toggle_bookmark_in_range(&path, (1, 3, 20), Some((1, 3, 60)), "Ch 2".to_string()));
+        assert!(state.toggle_bookmark_in_range(
+            &path,
+            (1, 3, 20),
+            Some((1, 3, 60)),
+            "Ch 2".to_string()
+        ));
         assert!(state.has_bookmark_in_range(&path, (1, 3, 15), Some((1, 3, 50))));
-        // Second toggle within page range removes it even if page start shifted slightly
-        assert!(!state.toggle_bookmark_in_range(&path, (1, 3, 15), Some((1, 3, 50)), "Dup".to_string()));
+        assert!(!state.toggle_bookmark_in_range(
+            &path,
+            (1, 3, 15),
+            Some((1, 3, 50)),
+            "Dup".to_string()
+        ));
         assert!(!state.has_bookmark_in_range(&path, (1, 3, 15), Some((1, 3, 50))));
 
-        assert!(state.toggle_bookmark_in_range(&path, (1, 3, 0), Some((1, 3, 40)), "Start".to_string()));
-        assert!(state.toggle_bookmark_in_range(&path, (1, 3, 50), Some((1, 3, 90)), "Mid".to_string()));
+        assert!(state.toggle_bookmark_in_range(
+            &path,
+            (1, 3, 0),
+            Some((1, 3, 40)),
+            "Start".to_string()
+        ));
+        assert!(state.toggle_bookmark_in_range(
+            &path,
+            (1, 3, 50),
+            Some((1, 3, 90)),
+            "Mid".to_string()
+        ));
         assert_eq!(state.get_bookmarks(&path).len(), 2);
 
-        state.remove_bookmark(&path, 2); // exact len boundary
+        state.remove_bookmark(&path, 2);
         assert_eq!(state.get_bookmarks(&path).len(), 2);
         state.remove_bookmark(&path, 1);
         state.remove_bookmark(&path, 0);

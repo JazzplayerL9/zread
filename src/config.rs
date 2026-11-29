@@ -11,6 +11,8 @@ pub struct Config {
     pub compact_paragraphs: bool,
     pub zen_mode: bool,
     pub sort_by_recent: bool,
+    pub hide_finished: bool,
+    pub auto_turn_secs: u16,
     pub wpm: u16,
     pub resume_last_book: bool,
     pub esc_quit_hold_ms: u64,
@@ -26,6 +28,8 @@ impl Default for Config {
             compact_paragraphs: false,
             zen_mode: false,
             sort_by_recent: true,
+            hide_finished: false,
+            auto_turn_secs: 15,
             wpm: 260,
             resume_last_book: true,
             esc_quit_hold_ms: 3000,
@@ -126,6 +130,8 @@ mod tests {
             compact_paragraphs: true,
             zen_mode: true,
             sort_by_recent: false,
+            hide_finished: true,
+            auto_turn_secs: 20,
             theme: "Amber".to_string(),
             wpm: 320,
             ..Config::default()
@@ -136,6 +142,8 @@ mod tests {
         assert!(loaded.compact_paragraphs);
         assert!(loaded.zen_mode);
         assert!(!loaded.sort_by_recent);
+        assert!(loaded.hide_finished);
+        assert_eq!(loaded.auto_turn_secs, 20);
         assert_eq!(loaded.theme, "Amber");
         assert_eq!(loaded.wpm, 320);
         let _ = std::fs::remove_file(&path);

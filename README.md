@@ -4,7 +4,7 @@ A lightweight, distraction-free TUI e-reader written in Rust (`ratatui` + `cross
 
 ## Features
 
-* **Formats:** EPUB (EPUB 2 `toc.ncx` & EPUB 3 `nav.xhtml`), Markdown (`.md`), and plain text (`.txt`).
+* **Formats:** EPUB (EPUB 2 `toc.ncx` & EPUB 3 `nav.xhtml`), FictionBook (`.fb2`), HTML (`.html`/`.htm`), Markdown (`.md`), and plain text (`.txt`).
 * **Small-Screen Ergonomics:**
   * Styled paragraphs (bold/accent headings, indented italic quotes, preserved `<br/>` verse line breaks) plus hyphen-aware wrapping and smart punctuation normalization inspired by `pala-one-rs`.
   * OCR EPUB cleanup (strips `pagenum` / `pagebreak` spans, soft hyphens, and boilerplate), EPUB TOC `#fragment` chapter splitting, and automatic sectioning for TOC-less scanned EPUBs.
@@ -96,7 +96,7 @@ cargo build --release --target aarch64-unknown-linux-musl
 
 ### Deploy binary & launcher entry
 
-1. Install the `.deb` package (`sudo apt install ./zread_0.3.2-1_arm64.deb`), or copy the static binary to `/usr/bin/zread`.
+1. Install the `.deb` package (`sudo apt install ./zread_0.4.0-1_arm64.deb`), or copy the static binary to `/usr/bin/zread`.
 2. Install the launcher icon and `.desktop` entry:
    ```bash
    sudo install -m 644 zread_icon.png /usr/share/APPLaunch/share/images/zread.png

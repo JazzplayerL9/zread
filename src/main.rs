@@ -2,7 +2,9 @@ mod app;
 mod book;
 mod catalog;
 mod config;
+mod dict;
 mod layout;
+mod qr;
 mod state;
 mod theme;
 mod ui;
@@ -56,6 +58,8 @@ fn main() -> io::Result<()> {
             Duration::from_millis(16)
         } else if app.esc_hold_start.is_some()
             || app.cat_busy
+            || app.dict_busy
+            || app.auto_turn_active
             || app.mode == ScreenMode::Upload
             || app.status_msg_at.is_some()
         {

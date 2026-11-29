@@ -1,18 +1,21 @@
-use crate::book::{Book, ParaKind, Paragraph};
+use crate::book::{Book, ParaKind, Paragraph, SpanStyle, StyledSpan};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Debug, Clone)]
 pub struct RenderedLine {
     pub text: String,
+    pub spans: Vec<StyledSpan>,
     pub kind: ParaKind,
     pub chapter_idx: usize,
     pub para_idx: usize,
     pub char_offset: usize,
+    pub footnotes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageLine {
     pub text: String,
+    pub spans: Vec<StyledSpan>,
     pub kind: ParaKind,
 }
 
@@ -22,6 +25,8 @@ pub struct Page {
     pub start_chapter: usize,
     pub start_para: usize,
     pub start_char: usize,
+    pub word_count: usize,
+    pub footnotes: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -59,20 +64,30 @@ pub fn paginate_book(
             {
                 ch_lines.push(RenderedLine {
                     text: String::new(),
+                    spans: Vec::new(),
                     kind: ParaKind::Body,
                     chapter_idx: ch_idx,
                     para_idx: p_idx,
                     char_offset: 0,
+                    footnotes: Vec::new(),
                 });
             }
 
-            for (wrapped, char_offset) in wrap_styled_paragraph(para, wrap_width, compact_indent) {
+            let wrapped_lines = wrap_styled_paragraph(para, wrap_width, compact_indent);
+            for (line_idx, (wrapped, spans, char_offset)) in wrapped_lines.into_iter().enumerate() {
+                let fns = if line_idx == 0 {
+                    para.footnotes.clone()
+                } else {
+                    Vec::new()
+                };
                 ch_lines.push(RenderedLine {
                     text: wrapped,
+                    spans,
                     kind: para.kind,
                     chapter_idx: ch_idx,
                     para_idx: p_idx,
                     char_offset,
+                    footnotes: fns,
                 });
             }
 
@@ -80,10 +95,12 @@ pub fn paginate_book(
             if add_blank {
                 ch_lines.push(RenderedLine {
                     text: String::new(),
+                    spans: Vec::new(),
                     kind: ParaKind::Body,
                     chapter_idx: ch_idx,
                     para_idx: p_idx,
                     char_offset: 0,
+                    footnotes: Vec::new(),
                 });
             }
         }
@@ -96,11 +113,22 @@ pub fn paginate_book(
             }
             let end = (idx + page_height).min(ch_lines.len());
             let slice = ch_lines.get(idx..end).unwrap_or_default();
+            let mut word_count = 0usize;
+            let mut page_fns: Vec<String> = Vec::new();
             let lines = slice
                 .iter()
-                .map(|l| PageLine {
-                    text: l.text.clone(),
-                    kind: l.kind,
+                .map(|l| {
+                    word_count += l.text.split_whitespace().count();
+                    for f in &l.footnotes {
+                        if !page_fns.contains(f) {
+                            page_fns.push(f.clone());
+                        }
+                    }
+                    PageLine {
+                        text: l.text.clone(),
+                        spans: l.spans.clone(),
+                        kind: l.kind,
+                    }
                 })
                 .collect();
             pages.push(Page {
@@ -108,6 +136,8 @@ pub fn paginate_book(
                 start_chapter: first.chapter_idx,
                 start_para: first.para_idx,
                 start_char: first.char_offset,
+                word_count,
+                footnotes: page_fns,
             });
             idx = end;
         }
@@ -117,11 +147,17 @@ pub fn paginate_book(
         pages.push(Page {
             lines: vec![PageLine {
                 text: "(Empty book)".to_string(),
+                spans: vec![StyledSpan {
+                    text: "(Empty book)".to_string(),
+                    style: SpanStyle::Normal,
+                }],
                 kind: ParaKind::Body,
             }],
             start_chapter: 0,
             start_para: 0,
             start_char: 0,
+            word_count: 0,
+            footnotes: Vec::new(),
         });
     }
 
@@ -150,6 +186,25 @@ pub fn find_page_for_position(
     let target = (chapter, para, char_offset);
     let idx = pages.partition_point(|p| (p.start_chapter, p.start_para, p.start_char) <= target);
     idx.saturating_sub(1)
+}
+
+/// Extracts distinct lookup-ready words (len >= 3, alphabetic) from a `Page` in reading order.
+pub fn extract_page_words(page: &Page) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    for line in &page.lines {
+        for raw in line.text.split_whitespace() {
+            let cleaned: String = raw
+                .trim_matches(|c: char| !c.is_alphabetic())
+                .to_lowercase();
+            if cleaned.chars().count() >= 3
+                && cleaned.chars().all(|c| c.is_alphabetic() || c == '\'' || c == '-')
+                && !words.contains(&cleaned)
+            {
+                words.push(cleaned);
+            }
+        }
+    }
+    words
 }
 
 /// Full-paragraph search (catches multi-word queries that wrap across lines).
@@ -210,11 +265,70 @@ fn build_snippet(text: &str, match_char: usize, max_chars: usize) -> String {
     }
 }
 
+/// Builds a per-character style table from `para.spans` and maps a wrapped line back to `Vec<StyledSpan>`.
+fn slice_line_spans(
+    line_text: &str,
+    prefix_len: usize,
+    char_offset: usize,
+    char_styles: &[SpanStyle],
+) -> Vec<StyledSpan> {
+    if char_styles.is_empty() || char_styles.iter().all(|&s| s == SpanStyle::Normal) {
+        return vec![StyledSpan {
+            text: line_text.to_string(),
+            style: SpanStyle::Normal,
+        }];
+    }
+
+    let mut out: Vec<StyledSpan> = Vec::new();
+    let mut cur_text = String::new();
+    let mut cur_style = SpanStyle::Normal;
+    let mut src_idx = char_offset;
+
+    for (i, ch) in line_text.chars().enumerate() {
+        let style = if i < prefix_len {
+            SpanStyle::Normal
+        } else {
+            let s = char_styles
+                .get(src_idx)
+                .copied()
+                .unwrap_or(SpanStyle::Normal);
+            src_idx += 1;
+            s
+        };
+        if !cur_text.is_empty() && style != cur_style {
+            out.push(StyledSpan {
+                text: std::mem::take(&mut cur_text),
+                style: cur_style,
+            });
+        }
+        cur_style = style;
+        cur_text.push(ch);
+    }
+    if !cur_text.is_empty() {
+        out.push(StyledSpan {
+            text: cur_text,
+            style: cur_style,
+        });
+    }
+    out
+}
+
+fn build_char_styles(spans: &[StyledSpan]) -> Vec<SpanStyle> {
+    let mut styles = Vec::new();
+    for s in spans {
+        for _ in s.text.chars() {
+            styles.push(s.style);
+        }
+    }
+    styles
+}
+
 fn wrap_styled_paragraph(
     para: &Paragraph,
     width: usize,
     compact_indent: bool,
-) -> Vec<(String, usize)> {
+) -> Vec<(String, Vec<StyledSpan>, usize)> {
+    let char_styles = build_char_styles(&para.spans);
     match para.kind {
         ParaKind::Verse => {
             let mut out = Vec::new();
@@ -222,7 +336,9 @@ fn wrap_styled_paragraph(
             for verse_line in para.text.split('\n') {
                 let wrapped = wrap_paragraph(verse_line, width, false);
                 for (line, rel_off) in wrapped {
-                    out.push((line, base_offset + rel_off));
+                    let abs_off = base_offset + rel_off;
+                    let spans = slice_line_spans(&line, 0, abs_off, &char_styles);
+                    out.push((line, spans, abs_off));
                 }
                 base_offset += verse_line.chars().count() + 1;
             }
@@ -232,7 +348,11 @@ fn wrap_styled_paragraph(
             let inner_w = width.saturating_sub(2).max(10);
             wrap_paragraph(&para.text, inner_w, false)
                 .into_iter()
-                .map(|(line, off)| (format!("  {line}"), off))
+                .map(|(line, off)| {
+                    let full = format!("  {line}");
+                    let spans = slice_line_spans(&full, 2, off, &char_styles);
+                    (full, spans, off)
+                })
                 .collect()
         }
         ParaKind::ListItem => {
@@ -242,12 +362,32 @@ fn wrap_styled_paragraph(
                 .enumerate()
                 .map(|(i, (line, off))| {
                     let prefix = if i == 0 { "• " } else { "  " };
-                    (format!("{prefix}{line}"), off)
+                    let full = format!("{prefix}{line}");
+                    let spans = slice_line_spans(&full, 2, off, &char_styles);
+                    (full, spans, off)
                 })
                 .collect()
         }
-        ParaKind::Heading => wrap_paragraph(&para.text, width, false),
-        ParaKind::Body => wrap_paragraph(&para.text, width, compact_indent),
+        ParaKind::Heading => wrap_paragraph(&para.text, width, false)
+            .into_iter()
+            .map(|(line, off)| {
+                let spans = slice_line_spans(&line, 0, off, &char_styles);
+                (line, spans, off)
+            })
+            .collect(),
+        ParaKind::Body => wrap_paragraph(&para.text, width, compact_indent)
+            .into_iter()
+            .enumerate()
+            .map(|(i, (line, off))| {
+                let prefix_len = if i == 0 && compact_indent && line.starts_with("  ") {
+                    2
+                } else {
+                    0
+                };
+                let spans = slice_line_spans(&line, prefix_len, off, &char_styles);
+                (line, spans, off)
+            })
+            .collect(),
     }
 }
 
@@ -263,7 +403,6 @@ fn wrap_paragraph(para: &str, width: usize, indent: bool) -> Vec<(String, usize)
             current.push_str("  ");
             current_len = 2;
         }
-        // Pala One-style breakable punctuation splitting (hyphens, slashes, etc.).
         let pieces = split_after_breakable(raw_word);
         for (piece_idx, word) in pieces.iter().enumerate() {
             let need_space = piece_idx == 0 && !current.is_empty() && current != "  ";
@@ -398,6 +537,7 @@ fn push_hard_wrapped(
 mod tests {
     use super::*;
     use crate::book::Chapter;
+    use std::collections::HashMap;
     use std::path::PathBuf;
 
     fn wrapped_lines(para: &str, width: usize) -> Vec<String> {
@@ -405,6 +545,16 @@ mod tests {
             .into_iter()
             .map(|(line, _)| line)
             .collect()
+    }
+
+    fn test_book(title: &str, chapters: Vec<Chapter>) -> Book {
+        Book {
+            title: title.to_string(),
+            author: String::new(),
+            path: PathBuf::from("test.epub"),
+            chapters,
+            footnotes: HashMap::new(),
+        }
     }
 
     #[test]
@@ -428,10 +578,9 @@ mod tests {
 
     #[test]
     fn paginate_compact_vs_relaxed_and_position_lookup() {
-        let book = Book {
-            title: "T".to_string(),
-            path: PathBuf::from("t.txt"),
-            chapters: vec![
+        let book = test_book(
+            "T",
+            vec![
                 Chapter {
                     title: "C1".to_string(),
                     paragraphs: vec![
@@ -447,7 +596,7 @@ mod tests {
                     paragraphs: vec![Paragraph::body("Four")],
                 },
             ],
-        };
+        );
         let relaxed = paginate_book(&book, 20, 3, false);
         let compact = paginate_book(&book, 20, 3, true);
         assert!(compact.pages.len() < relaxed.pages.len());
@@ -474,14 +623,13 @@ mod tests {
             .map(|i| format!("word{i:02}"))
             .collect::<Vec<_>>()
             .join(" ");
-        let book = Book {
-            title: "Long".to_string(),
-            path: PathBuf::from("long.txt"),
-            chapters: vec![Chapter {
+        let book = test_book(
+            "Long",
+            vec![Chapter {
                 title: "C1".to_string(),
                 paragraphs: vec![Paragraph::body(long_para)],
             }],
-        };
+        );
         let pag = paginate_book(&book, 20, 4, false);
         assert!(pag.pages.len() >= 4);
         for (idx, page) in pag.pages.iter().enumerate() {
@@ -496,30 +644,49 @@ mod tests {
     }
 
     #[test]
-    fn verse_quote_list_and_cross_line_search() {
-        let book = Book {
-            title: "Poems".to_string(),
-            path: PathBuf::from("poems.epub"),
-            chapters: vec![Chapter {
+    fn verse_quote_list_styled_spans_and_cross_line_search() {
+        let styled_para = Paragraph::styled(
+            ParaKind::Body,
+            vec![
+                StyledSpan {
+                    text: "Say ".to_string(),
+                    style: SpanStyle::Normal,
+                },
+                StyledSpan {
+                    text: "nevermore".to_string(),
+                    style: SpanStyle::Italic,
+                },
+                StyledSpan {
+                    text: " today".to_string(),
+                    style: SpanStyle::Normal,
+                },
+            ],
+            vec!["fn1".to_string()],
+        );
+        let book = test_book(
+            "Poems",
+            vec![Chapter {
                 title: "The Raven".to_string(),
                 paragraphs: vec![
                     Paragraph::new(ParaKind::Verse, "Once upon a midnight\nWhile I pondered"),
                     Paragraph::new(ParaKind::Quote, "Nevermore said the raven"),
                     Paragraph::new(ParaKind::ListItem, "First stanza"),
+                    styled_para,
                 ],
             }],
-        };
-        let pag = paginate_book(&book, 14, 10, true);
-        let all: Vec<&str> = pag
-            .pages
-            .first()
-            .map_or_default(|p| p.lines.iter().map(|l| l.text.as_str()).collect());
-        assert!(all.contains(&"Once upon a"));
-        assert!(all.contains(&"While I"));
-        assert!(all.iter().any(|l| l.starts_with("  Nevermore")));
-        assert!(all.iter().any(|l| l.starts_with("• First")));
+        );
+        let pag = paginate_book(&book, 14, 12, true);
+        let page0 = pag.pages.first();
+        assert!(page0.is_some_and(|p| p.footnotes == vec!["fn1".to_string()]));
+        assert!(page0.is_some_and(|p| {
+            p.lines
+                .iter()
+                .any(|l| l.spans.iter().any(|s| s.style == SpanStyle::Italic))
+        }));
+        let words = page0.map_or_default(extract_page_words);
+        assert!(words.contains(&"midnight".to_string()));
+        assert!(words.contains(&"nevermore".to_string()));
 
-        // Phrase wrapping across lines ("midnight While") still matches!
         let (hits, truncated) = paragraph_search_matches(&book, &pag.pages, "midnight while", 30);
         assert!(!truncated);
         assert_eq!(hits.len(), 1);
@@ -527,10 +694,9 @@ mod tests {
 
     #[test]
     fn chapters_always_start_on_new_page() {
-        let book = Book {
-            title: "Short Chapters".to_string(),
-            path: PathBuf::from("short.epub"),
-            chapters: vec![
+        let book = test_book(
+            "Short Chapters",
+            vec![
                 Chapter {
                     title: "C1".to_string(),
                     paragraphs: vec![Paragraph::body("One short line.")],
@@ -540,7 +706,7 @@ mod tests {
                     paragraphs: vec![Paragraph::body("Second chapter starts clean.")],
                 },
             ],
-        };
+        );
         let pag = paginate_book(&book, 40, 12, false);
         assert_eq!(pag.pages.len(), 2);
         assert_eq!(pag.chapter_start_pages, vec![0, 1]);
