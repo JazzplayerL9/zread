@@ -144,7 +144,7 @@ pub struct App {
 
     // Wi-Fi Upload Portal state
     pub upload_server: Option<UploadServer>,
-    pub upload_qr: Vec<String>,
+    pub upload_qr: Option<QrCode>,
     pub upload_show_qr: bool,
     pub upload_log: Vec<String>,
 
@@ -248,7 +248,7 @@ impl App {
             cat_search_rx: None,
             cat_dl_rx: None,
             upload_server: None,
-            upload_qr: Vec::new(),
+            upload_qr: None,
             upload_show_qr: true,
             upload_log: Vec::new(),
             rsvp_words: Vec::new(),
@@ -797,12 +797,11 @@ impl App {
     pub fn start_upload_server(&mut self) {
         self.stop_upload_server();
         self.upload_log.clear();
-        self.upload_qr.clear();
+        self.upload_qr = None;
         match UploadServer::start(self.config.resolved_library_dir(), Config::config_path()) {
             Ok(server) => {
-                self.upload_qr = QrCode::encode(&server.url)
-                    .map_or_default(|q| q.to_half_block_lines());
-                self.upload_show_qr = !self.upload_qr.is_empty();
+                self.upload_qr = QrCode::encode(&server.url);
+                self.upload_show_qr = self.upload_qr.is_some();
                 self.upload_server = Some(server);
                 self.mode = ScreenMode::Upload;
                 self.clear_toast();
@@ -2130,8 +2129,16 @@ impl App {
     fn handle_upload_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char(' ' | 'v') => {
-                if !self.upload_qr.is_empty() {
-                    self.upload_show_qr = !self.upload_show_qr;
+                if let Some(qr) = &self.upload_qr {
+                    let min_rows = qr.size.div_ceil(2);
+                    if usize::from(self.last_size.1) < min_rows {
+                        self.set_toast(format!(
+                            "QR needs {min_rows} rows (screen: {}x{})",
+                            self.last_size.0, self.last_size.1
+                        ));
+                    } else {
+                        self.upload_show_qr = !self.upload_show_qr;
+                    }
                 }
             }
             KeyCode::Char('q' | 'z' | 'u') | KeyCode::Left | KeyCode::Enter => {

@@ -1034,51 +1034,65 @@ fn draw_upload(frame: &mut Frame, app: &App, area: Rect) {
         .as_ref()
         .map_or("(stopped)", |s| s.url.as_str());
 
-    // Compact QR view maximizes vertical room so a 21x21 Version-1 QR (12 half-block rows) scans cleanly.
-    if app.upload_show_qr && !app.upload_qr.is_empty() {
-        let qr_w = app.upload_qr.first().map_or(23, |l| l.chars().count()) as u16;
-        let qr_lines: Vec<Line> = app
-            .upload_qr
-            .iter()
-            .map(|r| {
-                Line::from(Span::styled(
-                    r.as_str(),
-                    Style::default()
-                        .fg(ratatui::style::Color::White)
-                        .bg(ratatui::style::Color::Black),
-                ))
-            })
-            .collect();
+    // Compact QR view adapts vertical quiet zone to terminal height:
+    // >= (size+2)/2 rows -> full quiet zone (12 rows for V1),
+    // == size.div_ceil(2) rows -> compact 11-row QR (all 21 modules intact),
+    // < size.div_ceil(2) rows -> fall back cleanly to URL + Upload Log.
+    if app.upload_show_qr {
+        if let Some(qr) = &app.upload_qr {
+            let full_rows = (qr.size + 2).div_ceil(2);
+            let min_rows = qr.size.div_ceil(2);
+            let h = usize::from(area.height);
+            if h >= min_rows {
+                let quiet_y = usize::from(h >= full_rows);
+                let rendered = qr.to_half_block_lines_with_quiet(quiet_y);
+                let qr_w = rendered.first().map_or(23, |l| l.chars().count()) as u16;
+                let qr_lines: Vec<Line> = rendered
+                    .iter()
+                    .map(|r| {
+                        Line::from(Span::styled(
+                            r.as_str(),
+                            Style::default()
+                                .fg(ratatui::style::Color::White)
+                                .bg(ratatui::style::Color::Black),
+                        ))
+                    })
+                    .collect();
 
-        if area.width >= qr_w + 13 {
-            let [left, right] = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Length(qr_w + 1), Constraint::Min(12)])
-                .areas(area);
-            frame.render_widget(Paragraph::new(qr_lines), left);
+                if area.width >= qr_w + 13 {
+                    let [left, right] = Layout::default()
+                        .direction(Direction::Horizontal)
+                        .constraints([Constraint::Length(qr_w + 1), Constraint::Min(12)])
+                        .areas(area);
+                    frame.render_widget(Paragraph::new(qr_lines), left);
 
-            let mut info = vec![
-                Line::from(Span::styled(
-                    "Wi-Fi Portal",
-                    Style::default()
-                        .fg(theme.accent)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Line::from(Span::styled(url, Style::default().fg(theme.fg))),
-                Line::from(""),
-                Line::from(Span::styled("Spc:log z:stop", Style::default().fg(theme.muted))),
-            ];
-            for ev in app.upload_log.iter().rev().take(4) {
-                info.push(Line::from(Span::styled(
-                    ev.as_str(),
-                    Style::default().fg(theme.accent),
-                )));
+                    let mut info = vec![
+                        Line::from(Span::styled(
+                            "Wi-Fi Portal",
+                            Style::default()
+                                .fg(theme.accent)
+                                .add_modifier(Modifier::BOLD),
+                        )),
+                        Line::from(Span::styled(url, Style::default().fg(theme.fg))),
+                        Line::from(""),
+                        Line::from(Span::styled(
+                            "Spc:log z:stop",
+                            Style::default().fg(theme.muted),
+                        )),
+                    ];
+                    for ev in app.upload_log.iter().rev().take(4) {
+                        info.push(Line::from(Span::styled(
+                            ev.as_str(),
+                            Style::default().fg(theme.accent),
+                        )));
+                    }
+                    frame.render_widget(Paragraph::new(info).wrap(Wrap { trim: true }), right);
+                } else {
+                    frame.render_widget(Paragraph::new(qr_lines).alignment(Alignment::Center), area);
+                }
+                return;
             }
-            frame.render_widget(Paragraph::new(info).wrap(Wrap { trim: true }), right);
-        } else {
-            frame.render_widget(Paragraph::new(qr_lines).alignment(Alignment::Center), area);
         }
-        return;
     }
 
     let [header_area, body_area, footer_area] = Layout::default()
@@ -1436,8 +1450,7 @@ mod tests {
         app.search_matches = vec![(0, "Nevermore".to_string())];
         app.dict_words = vec!["midnight".to_string(), "nevermore".to_string()];
         app.notes_lines = vec!["**Ch 1 (10%):** Great opening".to_string()];
-        app.upload_qr = QrCode::encode("http://10.0.0.35:8080")
-            .map_or_default(|q| q.to_half_block_lines());
+        app.upload_qr = QrCode::encode("http://10.0.0.35:8080");
 
         let modes = [
             ScreenMode::Library,

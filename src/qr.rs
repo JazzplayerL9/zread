@@ -159,27 +159,27 @@ impl QrCode {
         self.modules.get(y * self.size + x).copied().unwrap_or(false)
     }
 
-    /// Render to compact terminal lines using Unicode half-blocks (`▀`, `▄`, `█`, ` `)
-    /// with a 1-module white quiet zone. Uses inverted dark-on-light semantics
-    /// (caller displays with light fg on dark bg, where light = paper/quiet zone).
-    pub fn to_half_block_lines(&self) -> Vec<String> {
-        let quiet = 1usize;
-        let total = self.size + quiet * 2;
-        let mut lines = Vec::with_capacity(total.div_ceil(2));
+    /// Render to compact terminal lines using Unicode half-blocks (`▀`, `▄`, `█`, ` `).
+    /// `quiet_y` controls vertical quiet-zone modules (1 = 12 rows for V1, 0 = 11 rows for V1).
+    pub fn to_half_block_lines_with_quiet(&self, quiet_y: usize) -> Vec<String> {
+        let quiet_x = 1usize;
+        let total_w = self.size + quiet_x * 2;
+        let total_h = self.size + quiet_y * 2;
+        let mut lines = Vec::with_capacity(total_h.div_ceil(2));
         let is_light = |x: usize, y: usize| -> bool {
-            if x < quiet || y < quiet || x >= quiet + self.size || y >= quiet + self.size {
+            if x < quiet_x || y < quiet_y || x >= quiet_x + self.size || y >= quiet_y + self.size {
                 true
             } else {
-                !self.is_dark(x - quiet, y - quiet)
+                !self.is_dark(x - quiet_x, y - quiet_y)
             }
         };
 
         let mut y = 0;
-        while y < total {
-            let mut row = String::with_capacity(total * 3);
-            for x in 0..total {
+        while y < total_h {
+            let mut row = String::with_capacity(total_w * 3);
+            for x in 0..total_w {
                 let top_light = is_light(x, y);
-                let bot_light = if y + 1 < total {
+                let bot_light = if y + 1 < total_h {
                     is_light(x, y + 1)
                 } else {
                     true
@@ -196,6 +196,11 @@ impl QrCode {
             y += 2;
         }
         lines
+    }
+
+    #[cfg(test)]
+    pub fn to_half_block_lines(&self) -> Vec<String> {
+        self.to_half_block_lines_with_quiet(1)
     }
 }
 
