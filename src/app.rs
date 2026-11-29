@@ -130,8 +130,9 @@ impl App {
             app.open_book(&path);
         } else if app.config.resume_last_book {
             if let Some(last) = app.state.last_book.clone() {
-                let p = PathBuf::from(last);
-                if p.exists() {
+                let raw_p = PathBuf::from(last);
+                if raw_p.exists() {
+                    let p = std::fs::canonicalize(&raw_p).unwrap_or(raw_p);
                     if let Some(pos) = app.library.iter().position(|e| e.path == p) {
                         app.lib_selected = pos;
                     }
@@ -260,7 +261,7 @@ impl App {
 
     pub fn esc_hold_remaining_secs(&self) -> Option<u64> {
         let start = self.esc_hold_start?;
-        let hold_ms = self.config.esc_quit_hold_ms;
+        let hold_ms = self.config.esc_quit_hold_ms.max(500);
         let elapsed_ms = start.elapsed().as_millis() as u64;
         if elapsed_ms >= hold_ms {
             Some(0)
@@ -303,6 +304,12 @@ impl App {
     }
 
     pub fn refresh_library(&mut self) {
+        let prev_selected_path = self
+            .library
+            .get(self.lib_selected)
+            .map(|e| e.path.clone())
+            .or_else(|| self.book.as_ref().map(|b| b.path.clone()));
+
         self.library.clear();
         let books_dir = self.config.resolved_library_dir();
         if self.persist && !books_dir.exists() {
@@ -339,6 +346,12 @@ impl App {
 
         if self.library.is_empty() {
             self.lib_selected = 0;
+        } else if let Some(target_path) = prev_selected_path {
+            if let Some(pos) = self.library.iter().position(|e| e.path == target_path) {
+                self.lib_selected = pos;
+            } else if self.lib_selected >= self.library.len() {
+                self.lib_selected = self.library.len() - 1;
+            }
         } else if self.lib_selected >= self.library.len() {
             self.lib_selected = self.library.len() - 1;
         }
@@ -394,9 +407,10 @@ impl App {
     pub fn open_book(&mut self, path: &Path) {
         match Book::load(path) {
             Ok(book) => {
-                let key = book.path.to_string_lossy().to_string();
+                let book_path = book.path.clone();
+                let key = book_path.to_string_lossy().to_string();
                 let had_saved = self.state.progress.contains_key(&key);
-                let saved = self.state.get_progress(&book.path);
+                let saved = self.state.get_progress(&book_path);
                 let (w, h) = if self.last_size == (0, 0) {
                     (40, 14)
                 } else {
@@ -414,7 +428,7 @@ impl App {
                 if self.last_size != (0, 0) && !had_saved {
                     self.save_current_progress();
                 } else {
-                    self.state.touch_last_opened(path);
+                    self.state.touch_last_opened(&book_path);
                     self.save_state();
                 }
             }
@@ -696,9 +710,10 @@ impl App {
     pub fn handle_key(&mut self, key: KeyEvent) {
         if key.kind == KeyEventKind::Release {
             if key.code == KeyCode::Esc && self.esc_hold_start.is_some() {
-                let held_long_enough = self.esc_hold_start.is_some_and(|s| {
-                    s.elapsed() >= Duration::from_millis(self.config.esc_quit_hold_ms)
-                });
+                let hold_ms = self.config.esc_quit_hold_ms.max(500);
+                let held_long_enough = self
+                    .esc_hold_start
+                    .is_some_and(|s| s.elapsed() >= Duration::from_millis(hold_ms));
                 self.esc_hold_start = None;
                 self.esc_last_seen = None;
                 if !held_long_enough {
@@ -725,7 +740,9 @@ impl App {
             } else {
                 self.esc_last_seen = Some(now);
                 if let Some(start) = self.esc_hold_start {
-                    if start.elapsed() >= Duration::from_millis(self.config.esc_quit_hold_ms) {
+                    if start.elapsed()
+                        >= Duration::from_millis(self.config.esc_quit_hold_ms.max(500))
+                    {
                         self.quit_cleanly();
                     }
                 }
@@ -775,8 +792,12 @@ impl App {
             ScreenMode::Catalog => {
                 if self.cat_busy {
                     self.cancel_catalog_job();
-                    self.cat_typing = true;
-                    self.cat_status = Some("Cancelled. Edit query & Enter".to_string());
+                    self.cat_typing = self.cat_results.is_empty();
+                    self.cat_status = Some(if self.cat_typing {
+                        "Cancelled. Edit query & Enter".to_string()
+                    } else {
+                        "Cancelled. Pick another or /:new".to_string()
+                    });
                 } else if !self.cat_typing {
                     self.cat_typing = true;
                     self.cat_status = Some("Type query & Enter (Esc:Library)".to_string());
@@ -1146,6 +1167,16 @@ impl App {
     }
 
     fn handle_goto_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('u') {
+            self.goto_buf.clear();
+            return;
+        }
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return;
+        }
         match key.code {
             KeyCode::Char('q' | 'z') | KeyCode::Left => {
                 self.mode = ScreenMode::Reader;
@@ -1251,6 +1282,14 @@ impl App {
             }
             KeyCode::Char('m') => {
                 self.toggle_current_bookmark();
+                if let Some(book) = &self.book {
+                    let new_count = self.state.get_bookmarks(&book.path).len();
+                    if new_count == 0 {
+                        self.bm_selected = 0;
+                    } else if self.bm_selected >= new_count {
+                        self.bm_selected = new_count - 1;
+                    }
+                }
             }
             KeyCode::Char('d') | KeyCode::Backspace | KeyCode::Delete => {
                 if let Some(book) = &self.book {
@@ -1294,6 +1333,16 @@ impl App {
             return;
         }
         if self.cat_typing {
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('u') {
+                self.cat_query.clear();
+                return;
+            }
+            if key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                return;
+            }
             match key.code {
                 KeyCode::Enter => {
                     let query = self.cat_query.clone();
@@ -1374,6 +1423,16 @@ impl App {
     }
 
     fn handle_note_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('u') {
+            self.note_buf.clear();
+            return;
+        }
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return;
+        }
         match key.code {
             KeyCode::Enter => {
                 self.save_current_note();
@@ -1460,6 +1519,17 @@ impl App {
 
     fn handle_search_key(&mut self, key: KeyEvent) {
         if self.search_typing {
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('u') {
+                self.search_query.clear();
+                self.run_search();
+                return;
+            }
+            if key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                return;
+            }
             match key.code {
                 KeyCode::Enter => {
                     if self.search_matches.len() == 1 {
@@ -1544,8 +1614,7 @@ impl App {
     }
 
     fn handle_help_key(&mut self, key: KeyEvent) {
-        let visible_rows = usize::from(self.last_size.1).saturating_sub(4).max(4);
-        let max_scroll = HELP_LINE_COUNT.saturating_sub(visible_rows);
+        let max_scroll = HELP_LINE_COUNT.saturating_sub(1);
         match key.code {
             KeyCode::Char('?' | 'q' | ' ' | 'z') | KeyCode::Left => {
                 self.mode = self.help_return_mode;
@@ -1589,7 +1658,11 @@ impl App {
         if self.rsvp_words.is_empty() {
             return;
         }
-        self.rsvp_idx = start_word_idx.min(self.rsvp_words.len() - 1);
+        self.rsvp_idx = if found_start {
+            start_word_idx.min(self.rsvp_words.len() - 1)
+        } else {
+            self.rsvp_words.len() - 1
+        };
         self.rsvp_playing = true;
         self.rsvp_last_tick = Instant::now();
         self.mode = ScreenMode::Rsvp;

@@ -756,14 +756,26 @@ fn draw_search(frame: &mut Frame, app: &App, area: Rect) {
             .fg(theme.accent)
             .add_modifier(Modifier::BOLD),
     );
-    let mut state = ListState::default();
-    if !app.search_matches.is_empty() {
+    if app.search_matches.is_empty() {
+        let hint = if app.search_query.trim().len() < 2 {
+            "Type 2+ chars to search"
+        } else {
+            "No matches"
+        };
+        frame.render_widget(
+            Paragraph::new(hint)
+                .style(Style::default().fg(theme.muted))
+                .alignment(Alignment::Center),
+            inner,
+        );
+    } else {
+        let mut state = ListState::default();
         state.select(Some(app.search_selected));
+        frame.render_stateful_widget(list, inner, &mut state);
     }
-    frame.render_stateful_widget(list, inner, &mut state);
 }
 
-fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_help(frame: &mut Frame, app: &mut App, area: Rect) {
     let theme = app.theme();
     let popup = centered_rect(94, 88, area);
     frame.render_widget(Clear, popup);
@@ -822,7 +834,8 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
     let max_scroll = help_lines
         .len()
         .saturating_sub(popup.height.saturating_sub(2) as usize);
-    let scroll = app.help_scroll.min(max_scroll) as u16;
+    app.help_scroll = app.help_scroll.min(max_scroll);
+    let scroll = app.help_scroll as u16;
 
     let widget = Paragraph::new(help_lines)
         .scroll((scroll, 0))
@@ -944,4 +957,70 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
         ])
         .areas(v_mid);
     center
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::book::{Book, Chapter, Paragraph};
+    use crate::config::Config;
+    use crate::state::AppState;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use std::path::PathBuf;
+
+    #[test]
+    fn render_all_screens_across_tiny_cardputer_and_desktop_sizes() {
+        let mut app = App::new_in_memory(Config::default(), AppState::default());
+        app.book = Some(Book {
+            title: "日本語テスト — Poe's Complete Works 📖".to_string(),
+            path: PathBuf::from("/tmp/zread_ui_test.epub"),
+            chapters: vec![Chapter {
+                title: "Chapter 1".to_string(),
+                paragraphs: vec![
+                    Paragraph::new(ParaKind::Heading, "The Raven"),
+                    Paragraph::new(ParaKind::Verse, "Once upon a midnight\nWhile I pondered"),
+                    Paragraph::new(ParaKind::Quote, "Nevermore"),
+                    Paragraph::new(ParaKind::ListItem, "First item"),
+                    Paragraph::body("Regular body paragraph with enough text to wrap."),
+                ],
+            }],
+        });
+        app.rsvp_words = vec![("supercalifragilistic".to_string(), 0, 0, 0)];
+        app.search_query = "never".to_string();
+        app.search_matches = vec![(0, "Nevermore".to_string())];
+
+        let modes = [
+            ScreenMode::Library,
+            ScreenMode::Reader,
+            ScreenMode::QuickMenu,
+            ScreenMode::Toc,
+            ScreenMode::Bookmarks,
+            ScreenMode::Goto,
+            ScreenMode::Note,
+            ScreenMode::Search,
+            ScreenMode::Catalog,
+            ScreenMode::Upload,
+            ScreenMode::Help,
+            ScreenMode::Rsvp,
+        ];
+
+        for (w, h) in [(12u16, 6u16), (40, 10), (40, 14), (100, 30)] {
+            app.ensure_layout(w, h);
+            let backend = TestBackend::new(w, h);
+            if let Ok(mut term) = Terminal::new(backend) {
+                for &mode in &modes {
+                    app.mode = mode;
+                    app.help_scroll = 999; // verify draw_help clamps without panic
+                    assert!(term.draw(|f| draw(f, &mut app)).is_ok());
+                }
+                // Also render Zen mode with active toast
+                app.config.zen_mode = true;
+                app.mode = ScreenMode::Reader;
+                app.set_toast("Bookmarked!");
+                assert!(term.draw(|f| draw(f, &mut app)).is_ok());
+                app.config.zen_mode = false;
+            }
+        }
+    }
 }

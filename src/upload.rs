@@ -171,6 +171,19 @@ fn handle_connection(mut stream: TcpStream, library_dir: &Path, tx: &Sender<Uplo
                 return;
             };
 
+            if matches!(
+                safe_name.as_str(),
+                "Welcome.md" | "Cardputer_Zero_Field_Guide.epub"
+            ) {
+                send_response(
+                    &mut stream,
+                    "403 Forbidden",
+                    "text/plain",
+                    b"Built-in guide cannot be overwritten",
+                );
+                return;
+            }
+
             let dest = library_dir.join(&safe_name);
             if dest.exists() && !overwrite {
                 send_response(
@@ -493,10 +506,11 @@ button.del{{background:#4a2622;color:#f3c6c0}}#msg{{min-height:1.4rem;color:#ebb
 <div id="msg"></div><ul>{rows}</ul>
 <script>
 const msg=document.getElementById('msg'),inp=document.getElementById('f'),drop=document.getElementById('drop');
-async function uploadFiles(list){{for(const file of list){{msg.textContent='Uploading '+file.name+'...';
+async function uploadFiles(list){{let ok=0,err=0;for(const file of list){{msg.textContent='Uploading '+file.name+'...';
 let res=await fetch('/upload?file='+encodeURIComponent(file.name),{{method:'POST',body:file}});
 if(res.status===409&&confirm(file.name+' exists. Overwrite?')){{res=await fetch('/upload?overwrite=1&file='+encodeURIComponent(file.name),{{method:'POST',body:file}});}}
-msg.textContent=res.ok?'Uploaded '+file.name:('Error: '+await res.text());}}location.reload();}}
+if(res.ok){{ok++;msg.textContent='Uploaded '+file.name;}}else{{err++;msg.textContent='Error ('+file.name+'): '+await res.text();}}}}
+if(ok>0&&err===0)location.reload();}}
 async function delFile(name){{if(!confirm('Delete '+name+'?'))return;const r=await fetch('/delete?file='+encodeURIComponent(name),{{method:'POST'}});if(r.ok)location.reload();else msg.textContent=await r.text();}}
 inp.onchange=()=>uploadFiles(inp.files);
 drop.ondragover=e=>{{e.preventDefault();drop.style.background='#221e1a'}};
@@ -533,5 +547,67 @@ mod tests {
             query_param("overwrite=1&file=The%20Raven.epub", "overwrite").as_deref(),
             Some("1")
         );
+    }
+
+    #[test]
+    fn upload_server_end_to_end_http() {
+        let dir = std::env::temp_dir().join(format!("zread_upload_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        let Ok(mut srv) = UploadServer::start(dir.clone()) else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        let port = srv
+            .url
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(0);
+        assert!(port > 0);
+
+        let send = |req: &[u8]| -> String {
+            let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) else {
+                return String::new();
+            };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+            let _ = s.write_all(req);
+            let mut resp = Vec::new();
+            let _ = s.read_to_end(&mut resp);
+            String::from_utf8_lossy(&resp).into_owned()
+        };
+
+        // 1. GET /
+        let index = send(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(index.starts_with("HTTP/1.1 200 OK"));
+        assert!(index.contains("zread Library Portal"));
+
+        // 2. POST /upload new file
+        let up1 = send(
+            b"POST /upload?file=Notes.txt HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello",
+        );
+        assert!(up1.starts_with("HTTP/1.1 200 OK"));
+        assert!(dir.join("Notes.txt").exists());
+
+        // 3. Duplicate upload -> 409 Conflict
+        let up2 = send(
+            b"POST /upload?file=Notes.txt HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nworld",
+        );
+        assert!(up2.starts_with("HTTP/1.1 409 Conflict"));
+
+        // 4. Protected file overwrite -> 403 Forbidden
+        let prot = send(
+            b"POST /upload?overwrite=1&file=Welcome.md HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nhack",
+        );
+        assert!(prot.starts_with("HTTP/1.1 403 Forbidden"));
+
+        // 5. POST /delete
+        let del = send(b"POST /delete?file=Notes.txt HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(del.starts_with("HTTP/1.1 200 OK"));
+        assert!(!dir.join("Notes.txt").exists());
+
+        srv.stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

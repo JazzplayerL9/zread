@@ -443,12 +443,26 @@ pub fn download_book(
         return Err("Cancelled".to_string());
     }
 
+    if ext == "epub" && !has_zip_magic(&part) {
+        let _ = std::fs::remove_file(&part);
+        return Err("Download was not a valid EPUB".to_string());
+    }
+
     std::fs::rename(&part, &dest).map_err(|e| {
         let _ = std::fs::remove_file(&part);
         format!("Failed saving book: {e}")
     })?;
 
     Ok(dest)
+}
+
+fn has_zip_magic(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic).is_ok() && magic == *b"PK"
 }
 
 fn resolve_ia_epub_url(identifier: &str, cancel: &AtomicBool) -> Result<String, String> {

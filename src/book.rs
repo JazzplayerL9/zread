@@ -117,8 +117,8 @@ fn load_markdown(path: &Path) -> Result<Book, String> {
                 });
             }
             let h = normalize_line(heading);
-            cur_title.clone_from(&h);
             if !h.is_empty() {
+                cur_title.clone_from(&h);
                 cur_paras.push(Paragraph::new(ParaKind::Heading, h));
             }
         } else if let Some(heading) = trimmed
@@ -220,8 +220,11 @@ impl TocIndex {
             if !entries.iter().any(|(id, _)| id == &frag) {
                 entries.push((frag, label.clone()));
             }
+            self.file_titles.entry(href).or_insert(label);
+        } else {
+            // File-level TOC entry (no fragment) takes precedence over a fragment fallback.
+            self.file_titles.insert(href, label);
         }
-        self.file_titles.entry(href).or_insert(label);
     }
 
     fn is_empty(&self) -> bool {
@@ -239,15 +242,14 @@ fn load_epub(path: &Path) -> Result<Book, String> {
         .rsplit_once('/')
         .map_or_default(|(dir, _)| format!("{dir}/"));
 
-    let opf_xml = read_zip_string(&mut archive, &opf_path)?;
+    let opf_xml = preprocess_html_entities_for_xml(&read_zip_string(&mut archive, &opf_path)?);
     let opf_doc =
         roxmltree::Document::parse(&opf_xml).map_err(|e| format!("Invalid OPF XML: {e}"))?;
 
     let book_title = opf_doc
         .descendants()
         .find(|n| n.tag_name().name() == "title")
-        .and_then(|n| n.text())
-        .map(normalize_line)
+        .map(|n| normalize_line(&collect_inline_text(n)))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| fallback_title(path));
 
@@ -261,7 +263,8 @@ fn load_epub(path: &Path) -> Result<Book, String> {
     {
         if let (Some(id), Some(href)) = (item.attribute("id"), item.attribute("href")) {
             let full_href = resolve_rel(&opf_dir, href);
-            if item.attribute("media-type") == Some("application/x-dtbncx+xml") {
+            let media_type = item.attribute("media-type").unwrap_or("");
+            if media_type == "application/x-dtbncx+xml" {
                 ncx_href = Some(full_href.clone());
             }
             if item
@@ -270,7 +273,13 @@ fn load_epub(path: &Path) -> Result<Book, String> {
             {
                 nav_href = Some(full_href.clone());
             }
-            manifest.insert(id.to_string(), full_href);
+            let is_readable_doc = media_type.is_empty()
+                || media_type.contains("html")
+                || media_type == "text/plain"
+                || (media_type.contains("xml") && !media_type.starts_with("image/"));
+            if is_readable_doc {
+                manifest.insert(id.to_string(), full_href);
+            }
         }
     }
 
@@ -389,7 +398,12 @@ fn merge_continuation_paragraphs(existing: &mut Vec<Paragraph>, incoming: Vec<Pa
                 .text
                 .ends_with(['.', '!', '?', ':', '"', '\u{201d}', '\'', '\u{2019}', ')']);
             let starts_lower = first.text.chars().next().is_some_and(char::is_lowercase);
-            if prev.text.ends_with('-') && prev.text.len() > 1 {
+            let ends_word_hyphen = prev
+                .text
+                .strip_suffix('-')
+                .and_then(|s| s.chars().last())
+                .is_some_and(char::is_alphabetic);
+            if ends_word_hyphen && starts_lower {
                 prev.text.pop();
                 prev.text.push_str(&first.text);
             } else if !ends_sentence && starts_lower {
@@ -406,18 +420,37 @@ fn merge_continuation_paragraphs(existing: &mut Vec<Paragraph>, incoming: Vec<Pa
 }
 
 fn read_zip_string(archive: &mut ZipArchive<File>, name: &str) -> Result<String, String> {
+    let resolved_name = if archive.by_name(name).is_ok() {
+        name.to_string()
+    } else {
+        let target_norm = name.trim_start_matches("./").replace('\\', "/");
+        let mut found = None;
+        for i in 0..archive.len() {
+            if let Ok(entry) = archive.by_index(i) {
+                let ename = entry.name().trim_start_matches("./").replace('\\', "/");
+                if ename.eq_ignore_ascii_case(&target_norm) {
+                    found = Some(entry.name().to_string());
+                    break;
+                }
+            }
+        }
+        found.ok_or_else(|| format!("Missing '{name}' in EPUB"))?
+    };
+
     let mut entry = archive
-        .by_name(name)
+        .by_name(&resolved_name)
         .map_err(|e| format!("Missing '{name}' in EPUB: {e}"))?;
     let mut bytes = Vec::new();
     entry
         .read_to_end(&mut bytes)
         .map_err(|e| format!("Failed reading '{name}': {e}"))?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(text.trim_start_matches('\u{feff}').to_string())
 }
 
 fn parse_container_opf(xml: &str) -> Result<String, String> {
-    let doc = roxmltree::Document::parse(xml).map_err(|e| format!("Invalid container.xml: {e}"))?;
+    let clean = xml.trim_start_matches('\u{feff}');
+    let doc = roxmltree::Document::parse(clean).map_err(|e| format!("Invalid container.xml: {e}"))?;
     doc.descendants()
         .find(|n| n.tag_name().name() == "rootfile")
         .and_then(|n| n.attribute("full-path"))
@@ -433,7 +466,8 @@ fn split_href_fragment(src: &str) -> (&str, Option<String>) {
 }
 
 fn parse_ncx_titles(xml: &str, opf_dir: &str, toc: &mut TocIndex) {
-    let Ok(doc) = roxmltree::Document::parse(xml) else {
+    let preprocessed = preprocess_html_entities_for_xml(xml.trim_start_matches('\u{feff}'));
+    let Ok(doc) = roxmltree::Document::parse(&preprocessed) else {
         return;
     };
     for nav in doc
@@ -441,13 +475,16 @@ fn parse_ncx_titles(xml: &str, opf_dir: &str, toc: &mut TocIndex) {
         .filter(|n| n.tag_name().name() == "navPoint")
     {
         let label = nav
-            .descendants()
-            .find(|n| n.tag_name().name() == "text")
-            .and_then(|n| n.text())
-            .map_or_default(normalize_line);
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "navLabel")
+            .and_then(|nl| {
+                nl.descendants()
+                    .find(|n| n.is_element() && n.tag_name().name() == "text")
+            })
+            .map_or_default(|n| normalize_line(&collect_inline_text(n)));
         let src = nav
-            .descendants()
-            .find(|n| n.tag_name().name() == "content")
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "content")
             .and_then(|n| n.attribute("src"))
             .unwrap_or("");
         if !label.is_empty() && !src.is_empty() {
@@ -498,7 +535,8 @@ fn percent_decode(s: &str) -> String {
 }
 
 fn parse_nav_titles(xml: &str, nav_dir: &str, toc: &mut TocIndex) {
-    let Ok(doc) = roxmltree::Document::parse(xml) else {
+    let preprocessed = preprocess_html_entities_for_xml(xml.trim_start_matches('\u{feff}'));
+    let Ok(doc) = roxmltree::Document::parse(&preprocessed) else {
         return;
     };
     let toc_nav = doc.descendants().find(|n| {
@@ -1107,10 +1145,17 @@ mod tests {
             Some("It was the best of times.")
         );
 
-        // Single-char '-' should not strip as hyphenated word
+        // Single-char '-' or spaced em-dash should not strip as hyphenated word
         let mut dash = vec![Paragraph::body("-")];
         merge_continuation_paragraphs(&mut dash, vec![Paragraph::body("next")]);
         assert_eq!(dash.first().map(|p| p.text.as_str()), Some("- next"));
+
+        let mut emdash = vec![Paragraph::body("Wait -")];
+        merge_continuation_paragraphs(&mut emdash, vec![Paragraph::body("he said.")]);
+        assert_eq!(
+            emdash.first().map(|p| p.text.as_str()),
+            Some("Wait - he said.")
+        );
     }
 
     #[test]
