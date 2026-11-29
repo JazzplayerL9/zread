@@ -1034,27 +1034,28 @@ fn draw_upload(frame: &mut Frame, app: &App, area: Rect) {
         .as_ref()
         .map_or("(stopped)", |s| s.url.as_str());
 
-    // Compact QR view maximizes vertical room so a 25x25 QR (14 half-block rows) scans cleanly.
-    if app.upload_show_qr && !app.upload_qr.is_empty() && area.height as usize >= app.upload_qr.len() {
-        let qr_w = app.upload_qr.first().map_or(27, |l| l.chars().count()) as u16;
-        if area.width >= qr_w + 18 {
+    // Compact QR view maximizes vertical room so a 21x21 Version-1 QR (12 half-block rows) scans cleanly.
+    if app.upload_show_qr && !app.upload_qr.is_empty() {
+        let qr_w = app.upload_qr.first().map_or(23, |l| l.chars().count()) as u16;
+        let qr_lines: Vec<Line> = app
+            .upload_qr
+            .iter()
+            .map(|r| {
+                Line::from(Span::styled(
+                    r.as_str(),
+                    Style::default()
+                        .fg(ratatui::style::Color::White)
+                        .bg(ratatui::style::Color::Black),
+                ))
+            })
+            .collect();
+
+        if area.width >= qr_w + 13 {
             let [left, right] = Layout::default()
                 .direction(Direction::Horizontal)
-                .constraints([Constraint::Length(qr_w + 2), Constraint::Min(12)])
+                .constraints([Constraint::Length(qr_w + 1), Constraint::Min(12)])
                 .areas(area);
-            let qr_lines: Vec<Line> = app
-                .upload_qr
-                .iter()
-                .map(|r| {
-                    Line::from(Span::styled(
-                        r.as_str(),
-                        Style::default()
-                            .fg(ratatui::style::Color::White)
-                            .bg(ratatui::style::Color::Black),
-                    ))
-                })
-                .collect();
-            frame.render_widget(Paragraph::new(qr_lines).alignment(Alignment::Center), left);
+            frame.render_widget(Paragraph::new(qr_lines), left);
 
             let mut info = vec![
                 Line::from(Span::styled(
@@ -1074,8 +1075,10 @@ fn draw_upload(frame: &mut Frame, app: &App, area: Rect) {
                 )));
             }
             frame.render_widget(Paragraph::new(info).wrap(Wrap { trim: true }), right);
-            return;
+        } else {
+            frame.render_widget(Paragraph::new(qr_lines).alignment(Alignment::Center), area);
         }
+        return;
     }
 
     let [header_area, body_area, footer_area] = Layout::default()

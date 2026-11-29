@@ -48,13 +48,27 @@ const SPECS: [VersionSpec; 4] = [
 
 impl QrCode {
     pub fn encode(data: &str) -> Option<Self> {
-        let bytes = data.as_bytes();
-        // Byte mode overhead: 4-bit mode + 8-bit length + 4-bit terminator = 2 bytes.
-        let spec = SPECS
-            .iter()
-            .find(|s| bytes.len() + 2 <= s.data_codewords)?;
+        let upper = data.to_ascii_uppercase();
+        let use_alnum = upper.chars().all(|c| alnum_value(c).is_some());
 
-        let mut codewords = encode_byte_mode(bytes, spec.data_codewords);
+        let spec = if use_alnum {
+            // Alphanumeric mode: 4-bit mode + 9-bit count + 11 bits per pair + 6 bits per odd char.
+            let n = upper.len();
+            let bit_len = 4 + 9 + (n / 2) * 11 + (n % 2) * 6;
+            let needed_bytes = bit_len.div_ceil(8);
+            SPECS.iter().find(|s| needed_bytes <= s.data_codewords)?
+        } else {
+            let bytes = data.as_bytes();
+            SPECS
+                .iter()
+                .find(|s| bytes.len() + 2 <= s.data_codewords)?
+        };
+
+        let mut codewords = if use_alnum {
+            encode_alnum_mode(&upper, spec.data_codewords)
+        } else {
+            encode_byte_mode(data.as_bytes(), spec.data_codewords)
+        };
         let ec = reed_solomon_ec(&codewords, spec.ec_codewords);
         codewords.extend_from_slice(&ec);
 
@@ -256,6 +270,40 @@ fn place_format_info(grid: &mut [bool], size: usize, bits: u16) {
     }
 }
 
+fn alnum_value(c: char) -> Option<u16> {
+    match c {
+        '0'..='9' => Some(c as u16 - '0' as u16),
+        'A'..='Z' => Some(c as u16 - 'A' as u16 + 10),
+        ' ' => Some(36),
+        '$' => Some(37),
+        '%' => Some(38),
+        '*' => Some(39),
+        '+' => Some(40),
+        '-' => Some(41),
+        '.' => Some(42),
+        '/' => Some(43),
+        ':' => Some(44),
+        _ => None,
+    }
+}
+
+fn encode_alnum_mode(text: &str, capacity: usize) -> Vec<u8> {
+    let mut bits: Vec<bool> = Vec::with_capacity(capacity * 8);
+    // Mode indicator: Alphanumeric = 0010
+    push_bits(&mut bits, 0b0010, 4);
+    // Character count (9 bits for versions 1–9)
+    push_bits(&mut bits, text.len() as u16, 9);
+    let vals: Vec<u16> = text.chars().filter_map(alnum_value).collect();
+    for pair in vals.chunks(2) {
+        if let [a, b] = pair {
+            push_bits(&mut bits, a * 45 + b, 11);
+        } else if let [a] = pair {
+            push_bits(&mut bits, *a, 6);
+        }
+    }
+    finish_data_bits(bits, capacity)
+}
+
 fn encode_byte_mode(bytes: &[u8], capacity: usize) -> Vec<u8> {
     let mut bits: Vec<bool> = Vec::with_capacity(capacity * 8);
     // Mode indicator: Byte = 0100
@@ -265,6 +313,10 @@ fn encode_byte_mode(bytes: &[u8], capacity: usize) -> Vec<u8> {
     for &b in bytes {
         push_bits(&mut bits, u16::from(b), 8);
     }
+    finish_data_bits(bits, capacity)
+}
+
+fn finish_data_bits(mut bits: Vec<bool>, capacity: usize) -> Vec<u8> {
     // Terminator (up to 4 zero bits)
     let rem = (capacity * 8).saturating_sub(bits.len()).min(4);
     bits.extend(std::iter::repeat_n(false, rem));
@@ -360,14 +412,13 @@ mod tests {
         let qr = QrCode::encode("http://10.0.0.35:8080");
         assert!(qr.is_some());
         if let Some(code) = qr {
-            assert_eq!(code.size, 25); // Version 2 (21 bytes)
-            // Top-left finder corners and center are dark
+            assert_eq!(code.size, 21); // Version 1 via Alphanumeric mode (21 chars <= 25)!
             assert!(code.is_dark(0, 0));
             assert!(code.is_dark(3, 3));
             assert!(!code.is_dark(1, 1));
-            // Half-block rendering fits compactly in 14 rows
+            // Half-block rendering fits compactly in 12 rows
             let lines = code.to_half_block_lines();
-            assert_eq!(lines.len(), 14);
+            assert_eq!(lines.len(), 12);
         }
         assert!(QrCode::encode("short").is_some_and(|c| c.size == 21));
         assert!(QrCode::encode(&"a".repeat(120)).is_none());

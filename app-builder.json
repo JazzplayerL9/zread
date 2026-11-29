@@ -1,7 +1,7 @@
 {
   "app_name": "zread",
   "package_name": "zread",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "store": {
     "summary": "Lightweight TUI e-reader for EPUB, FB2, HTML, Markdown, and TXT",
     "description": "A distraction-free Rust TUI e-reader built for the CardputerZero 320x170 screen. Supports EPUB 2/3, FB2, HTML, Markdown, and TXT with inline italics/bold, styled headings/quotes/verse, hyphen-aware wrapping, one-handed Reader Quick Menu, TOC, sub-paragraph bookmarks, EPUB footnote popups, offline/online dictionary lookup, Go-to page/%, jump history, hands-free auto-page-turn, reading stats & ETA, in-app notes viewer, cross-line search, pinned-ORP RSVP speed-reading, 4 low-glare themes, subfolder shelves & live library filtering, online book search (Standard Ebooks / Project Gutenberg), and a Wi-Fi web portal with QR code for uploading books, downloading notes, and editing settings.",
