@@ -2131,12 +2131,7 @@ impl App {
             KeyCode::Char(' ' | 'v') => {
                 if let Some(qr) = &self.upload_qr {
                     let min_rows = qr.size.div_ceil(2);
-                    if usize::from(self.last_size.1) < min_rows {
-                        self.set_toast(format!(
-                            "QR needs {min_rows} rows (screen: {}x{})",
-                            self.last_size.0, self.last_size.1
-                        ));
-                    } else {
+                    if usize::from(self.last_size.1) >= min_rows {
                         self.upload_show_qr = !self.upload_show_qr;
                     }
                 }

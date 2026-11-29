@@ -22,6 +22,7 @@ pub enum UploadEvent {
 
 pub struct UploadServer {
     pub url: String,
+    pub local_url: Option<String>,
     stop: Arc<AtomicBool>,
     pub events: Receiver<UploadEvent>,
     handle: Option<JoinHandle<()>>,
@@ -42,6 +43,7 @@ impl UploadServer {
             .port();
         let ip = detect_lan_ip().unwrap_or_else(|| "127.0.0.1".to_string());
         let url = format!("http://{ip}:{port}");
+        let local_url = detect_hostname().map(|h| format!("http://{h}.local:{port}"));
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
@@ -81,6 +83,7 @@ impl UploadServer {
 
         Ok(Self {
             url,
+            local_url,
             stop,
             events: rx,
             handle: Some(handle),
@@ -106,6 +109,18 @@ fn detect_lan_ip() -> Option<String> {
     sock.connect("1.1.1.1:80").ok()?;
     let addr = sock.local_addr().ok()?;
     Some(addr.ip().to_string())
+}
+
+fn detect_hostname() -> Option<String> {
+    let raw = std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .or_else(|| std::env::var("HOSTNAME").ok())?;
+    let host = raw.trim().trim_end_matches(".local");
+    if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+        None
+    } else {
+        Some(host.to_string())
+    }
 }
 
 struct HttpHead {

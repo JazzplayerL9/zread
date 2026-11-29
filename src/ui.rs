@@ -187,7 +187,7 @@ fn draw_library(frame: &mut Frame, app: &App, area: Rect) {
                     entry.pct.map_or_else(String::new, |p| format!(" {p:>3}%"))
                 };
                 let prefix = format!("{mark}[{}] ", entry.ext);
-                let label_raw = if !entry.author.is_empty() && !entry.is_dir && avail_w >= 46 {
+                let label_raw = if !entry.author.is_empty() && !entry.is_dir && avail_w >= 44 {
                     format!("{} - {}", entry.name, entry.author)
                 } else {
                     entry.name.clone()
@@ -229,8 +229,8 @@ fn draw_library(frame: &mut Frame, app: &App, area: Rect) {
 
     let default_status = if app.lib_filtering {
         " Type to filter · Enter:done · Esc:clear".to_string()
-    } else if area.width >= 50 {
-        " c:open /:find g:get u:web i:stats s:sort ?:help".to_string()
+    } else if area.width >= 44 {
+        " c:open /:find g:get u:web i:stats ?:help".to_string()
     } else {
         " c:open /:find g:get u:web ?:help".to_string()
     };
@@ -405,6 +405,14 @@ fn draw_reader(frame: &mut Frame, app: &App, area: Rect) {
                         ch_min,
                         app.current_page + 1,
                         total_pages
+                    )
+                } else if footer_area.width >= 44 {
+                    format!(
+                        "Ch{} {}/{} ~{}m Ent:menu",
+                        ch_num,
+                        app.current_page + 1,
+                        total_pages,
+                        ch_min
                     )
                 } else {
                     format!(
@@ -1033,65 +1041,76 @@ fn draw_upload(frame: &mut Frame, app: &App, area: Rect) {
         .upload_server
         .as_ref()
         .map_or("(stopped)", |s| s.url.as_str());
+    let local_url = app
+        .upload_server
+        .as_ref()
+        .and_then(|s| s.local_url.as_deref());
+    let qr_fits = app
+        .upload_qr
+        .as_ref()
+        .is_some_and(|qr| usize::from(area.height) >= qr.size.div_ceil(2));
 
     // Compact QR view adapts vertical quiet zone to terminal height:
     // >= (size+2)/2 rows -> full quiet zone (12 rows for V1),
     // == size.div_ceil(2) rows -> compact 11-row QR (all 21 modules intact),
     // < size.div_ceil(2) rows -> fall back cleanly to URL + Upload Log.
-    if app.upload_show_qr {
+    if app.upload_show_qr && qr_fits {
         if let Some(qr) = &app.upload_qr {
             let full_rows = (qr.size + 2).div_ceil(2);
-            let min_rows = qr.size.div_ceil(2);
             let h = usize::from(area.height);
-            if h >= min_rows {
-                let quiet_y = usize::from(h >= full_rows);
-                let rendered = qr.to_half_block_lines_with_quiet(quiet_y);
-                let qr_w = rendered.first().map_or(23, |l| l.chars().count()) as u16;
-                let qr_lines: Vec<Line> = rendered
-                    .iter()
-                    .map(|r| {
-                        Line::from(Span::styled(
-                            r.as_str(),
-                            Style::default()
-                                .fg(ratatui::style::Color::White)
-                                .bg(ratatui::style::Color::Black),
-                        ))
-                    })
-                    .collect();
+            let quiet_y = usize::from(h >= full_rows);
+            let rendered = qr.to_half_block_lines_with_quiet(quiet_y);
+            let qr_w = rendered.first().map_or(23, |l| l.chars().count()) as u16;
+            let qr_lines: Vec<Line> = rendered
+                .iter()
+                .map(|r| {
+                    Line::from(Span::styled(
+                        r.as_str(),
+                        Style::default()
+                            .fg(ratatui::style::Color::White)
+                            .bg(ratatui::style::Color::Black),
+                    ))
+                })
+                .collect();
 
-                if area.width >= qr_w + 13 {
-                    let [left, right] = Layout::default()
-                        .direction(Direction::Horizontal)
-                        .constraints([Constraint::Length(qr_w + 1), Constraint::Min(12)])
-                        .areas(area);
-                    frame.render_widget(Paragraph::new(qr_lines), left);
+            if area.width >= qr_w + 13 {
+                let [left, right] = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Length(qr_w + 1), Constraint::Min(12)])
+                    .areas(area);
+                frame.render_widget(Paragraph::new(qr_lines), left);
 
-                    let mut info = vec![
-                        Line::from(Span::styled(
-                            "Wi-Fi Portal",
-                            Style::default()
-                                .fg(theme.accent)
-                                .add_modifier(Modifier::BOLD),
-                        )),
-                        Line::from(Span::styled(url, Style::default().fg(theme.fg))),
-                        Line::from(""),
-                        Line::from(Span::styled(
-                            "Spc:log z:stop",
-                            Style::default().fg(theme.muted),
-                        )),
-                    ];
-                    for ev in app.upload_log.iter().rev().take(4) {
-                        info.push(Line::from(Span::styled(
-                            ev.as_str(),
-                            Style::default().fg(theme.accent),
-                        )));
-                    }
-                    frame.render_widget(Paragraph::new(info).wrap(Wrap { trim: true }), right);
-                } else {
-                    frame.render_widget(Paragraph::new(qr_lines).alignment(Alignment::Center), area);
+                let mut info = vec![
+                    Line::from(Span::styled(
+                        "Wi-Fi Portal",
+                        Style::default()
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(Span::styled(url, Style::default().fg(theme.fg))),
+                ];
+                if let Some(lurl) = local_url {
+                    info.push(Line::from(Span::styled(
+                        lurl,
+                        Style::default().fg(theme.muted),
+                    )));
                 }
-                return;
+                info.push(Line::from(""));
+                info.push(Line::from(Span::styled(
+                    "Spc:log z:stop",
+                    Style::default().fg(theme.muted),
+                )));
+                for ev in app.upload_log.iter().rev().take(4) {
+                    info.push(Line::from(Span::styled(
+                        ev.as_str(),
+                        Style::default().fg(theme.accent),
+                    )));
+                }
+                frame.render_widget(Paragraph::new(info).wrap(Wrap { trim: true }), right);
+            } else {
+                frame.render_widget(Paragraph::new(qr_lines).alignment(Alignment::Center), area);
             }
+            return;
         }
     }
 
@@ -1125,15 +1144,21 @@ fn draw_upload(frame: &mut Frame, app: &App, area: Rect) {
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         )),
-        Line::from(""),
     ];
+    if let Some(lurl) = local_url {
+        lines.push(Line::from(Span::styled(
+            lurl,
+            Style::default().fg(theme.fg),
+        )));
+    }
+    lines.push(Line::from(""));
     if app.upload_log.is_empty() {
         lines.push(Line::from(Span::styled(
-            "Upload .epub/.fb2/.html/.md/.txt, download notes, or edit settings.",
+            "Upload books, download notes, or edit settings.",
             Style::default().fg(theme.muted),
         )));
     } else {
-        for ev in app.upload_log.iter().rev().take(6) {
+        for ev in app.upload_log.iter().rev().take(4) {
             lines.push(Line::from(Span::styled(
                 ev.as_str(),
                 Style::default().fg(theme.fg),
@@ -1148,12 +1173,14 @@ fn draw_upload(frame: &mut Frame, app: &App, area: Rect) {
         body_area,
     );
 
+    let footer_hint = if qr_fits {
+        " Spc:QR/log · z/Esc/Enter:stop portal".to_string()
+    } else {
+        " z / Esc / Enter : Stop portal & return".to_string()
+    };
     frame.render_widget(
-        Paragraph::new(status_bar_text(
-            app,
-            " Spc:QR/log · z/Esc/Enter:stop portal".to_string(),
-        ))
-        .style(Style::default().bg(theme.status_bg).fg(theme.status_fg)),
+        Paragraph::new(status_bar_text(app, footer_hint))
+            .style(Style::default().bg(theme.status_bg).fg(theme.status_fg)),
         footer_area,
     );
 }
