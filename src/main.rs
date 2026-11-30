@@ -1,4 +1,5 @@
 mod app;
+mod bigfont;
 mod book;
 mod catalog;
 mod config;

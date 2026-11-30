@@ -14,6 +14,7 @@ pub struct Config {
     pub hide_finished: bool,
     pub auto_turn_secs: u16,
     pub wpm: u16,
+    pub rsvp_big_font: bool,
     pub resume_last_book: bool,
     pub esc_quit_hold_ms: u64,
 }
@@ -31,6 +32,7 @@ impl Default for Config {
             hide_finished: false,
             auto_turn_secs: 15,
             wpm: 260,
+            rsvp_big_font: true,
             resume_last_book: true,
             esc_quit_hold_ms: 3000,
         }

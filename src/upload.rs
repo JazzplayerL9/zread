@@ -210,6 +210,7 @@ fn handle_connection(
             cfg.zen_mode = query_param(&form, "zen_mode").as_deref() == Some("1");
             cfg.sort_by_recent = query_param(&form, "sort_by_recent").as_deref() == Some("1");
             cfg.hide_finished = query_param(&form, "hide_finished").as_deref() == Some("1");
+            cfg.rsvp_big_font = query_param(&form, "rsvp_big_font").as_deref() == Some("1");
             cfg.save_to(config_path);
             let _ = tx.send(UploadEvent::ConfigUpdated(Box::new(cfg)));
             send_response(&mut stream, "200 OK", "text/plain", b"Saved");
@@ -634,6 +635,7 @@ fn render_portal_html(library_dir: &Path, config_path: &Path) -> String {
     let ck_zen = if cfg.zen_mode { " checked" } else { "" };
     let ck_recent = if cfg.sort_by_recent { " checked" } else { "" };
     let ck_hide = if cfg.hide_finished { " checked" } else { "" };
+    let ck_big = if cfg.rsvp_big_font { " checked" } else { "" };
     let wpm = cfg.wpm;
     let auto_s = cfg.auto_turn_secs;
 
@@ -662,6 +664,7 @@ input,select{{background:#141210;color:#d6c7a9;border:1px solid #3c342e;border-r
 <label class="chk"><input type="checkbox" name="zen_mode" value="1"{ck_zen}>Zen mode</label>
 <label class="chk"><input type="checkbox" name="sort_by_recent" value="1"{ck_recent}>Sort by recent</label>
 <label class="chk"><input type="checkbox" name="hide_finished" value="1"{ck_hide}>Hide finished</label>
+<label class="chk"><input type="checkbox" name="rsvp_big_font" value="1"{ck_big}>Big RSVP font</label>
 <button type="submit" style="grid-column:span 2">Save Settings</button>
 </form>
 <script>

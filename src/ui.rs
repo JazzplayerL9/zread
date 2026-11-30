@@ -1,4 +1,5 @@
 use crate::app::{App, ScreenMode};
+use crate::bigfont;
 use crate::book::{ParaKind, SpanStyle};
 use crate::layout::PageLine;
 use crate::theme::Theme;
@@ -1306,6 +1307,7 @@ fn draw_help(frame: &mut Frame, app: &mut App, area: Rect) {
         Line::from(" Space         : Pause / Resume RSVP"),
         Line::from(" f/x or +/-    : RSVP WPM (+/- 20)"),
         Line::from(" z / c         : RSVP skip -/+10 words"),
+        Line::from(" s             : RSVP big / normal font"),
         Line::from(" z / Esc       : Back out of overlay"),
         Line::from(" Hold Esc / Q  : Save & Quit"),
     ];
@@ -1328,34 +1330,88 @@ fn draw_help(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_widget(widget, popup);
 }
 
-fn draw_rsvp(frame: &mut Frame, app: &App, area: Rect) {
-    let theme = app.theme();
-    let [_, top_guide, word_area, bot_guide, _, footer_area] = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(1),
-            Constraint::Length(1),
-        ])
-        .areas(area);
-
-    let word = app
-        .rsvp_words
-        .get(app.rsvp_idx)
-        .map_or("", |(w, _, _, _)| w.as_str());
-
-    let chars: Vec<char> = word.chars().collect();
-    let orp = match chars.len() {
+/// Optimal Recognition Point: index of the character the eye should fixate on.
+fn rsvp_orp(len: usize) -> usize {
+    match len {
         0..=1 => 0,
         2..=5 => 1,
         6..=9 => 2,
         10..=13 => 3,
         _ => 4,
-    };
+    }
+}
 
+/// Minimum terminal height for big RSVP text: guides + big line + footer.
+const RSVP_BIG_MIN_ROWS: u16 = bigfont::CELL_ROWS + 3;
+
+fn draw_rsvp(frame: &mut Frame, app: &App, area: Rect) {
+    let theme = app.theme();
+    let word = app
+        .rsvp_words
+        .get(app.rsvp_idx)
+        .map_or("", |(w, _, _, _)| w.as_str());
+    let orp = rsvp_orp(word.chars().count());
+
+    let big = app.config.rsvp_big_font && area.height >= RSVP_BIG_MIN_ROWS;
+    let word_rows = if big { bigfont::CELL_ROWS } else { 1 };
+    let [_, top_guide, word_area, bot_guide, _, footer_area] = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(0),
+            Constraint::Length(1),
+            Constraint::Length(word_rows),
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+
+    let rendered_big = big
+        .then(|| draw_rsvp_big_word(frame, app, word, orp, word_area))
+        .flatten();
+    let guide_col = rendered_big.unwrap_or_else(|| {
+        // Normal-size text: centered vertically within the word area.
+        let mid = Rect {
+            y: word_area.y + word_area.height / 2,
+            height: word_area.height.min(1),
+            ..word_area
+        };
+        draw_rsvp_small_word(frame, app, word, orp, mid)
+    });
+
+    let guide_pad = " ".repeat(guide_col);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            format!("{guide_pad}▼"),
+            Style::default().fg(theme.muted),
+        ))),
+        top_guide,
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            format!("{guide_pad}▲"),
+            Style::default().fg(theme.muted),
+        ))),
+        bot_guide,
+    );
+
+    let state_label = if app.rsvp_playing { "PLAY" } else { "PAUSE" };
+    let default_status = format!(
+        " [{state_label}] {}WPM f/x:wpm z/c:±10 s:size r:exit",
+        app.config.wpm
+    );
+    frame.render_widget(
+        Paragraph::new(status_bar_text(app, default_status))
+            .style(Style::default().bg(theme.status_bg).fg(theme.status_fg)),
+        footer_area,
+    );
+}
+
+/// Single-line RSVP word with the focus character at a fixed pivot column.
+/// Returns the pivot column (relative to `area.x`).
+fn draw_rsvp_small_word(frame: &mut Frame, app: &App, word: &str, orp: usize, area: Rect) -> usize {
+    let theme = app.theme();
+    let chars: Vec<char> = word.chars().collect();
     let prefix: String = chars
         .get(..orp.min(chars.len()))
         .unwrap_or_default()
@@ -1370,18 +1426,9 @@ fn draw_rsvp(frame: &mut Frame, app: &App, area: Rect) {
         .iter()
         .collect();
 
-    let pivot_col = ((word_area.width as usize) * 2 / 5).max(4);
+    let pivot_col = ((area.width as usize) * 2 / 5).max(4);
     let prefix_w = UnicodeWidthStr::width(prefix.as_str());
     let left_pad = pivot_col.saturating_sub(prefix_w);
-
-    let guide_pad = " ".repeat(pivot_col);
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            format!("{guide_pad}▼"),
-            Style::default().fg(theme.muted),
-        ))),
-        top_guide,
-    );
 
     let line = Line::from(vec![
         Span::raw(" ".repeat(left_pad)),
@@ -1394,26 +1441,74 @@ fn draw_rsvp(frame: &mut Frame, app: &App, area: Rect) {
         ),
         Span::styled(suffix, Style::default().fg(theme.fg)),
     ]);
-    frame.render_widget(Paragraph::new(line), word_area);
+    frame.render_widget(Paragraph::new(line), area);
+    pivot_col
+}
 
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            format!("{guide_pad}▲"),
-            Style::default().fg(theme.muted),
-        ))),
-        bot_guide,
-    );
+/// Horizontal placement of a big word, in sub-pixel columns.
+/// Keeps the focus glyph centered on the pivot when the word fits there; otherwise shifts
+/// the word just enough to fit. Returns `(origin, focus_center)` or `None` if too wide.
+fn rsvp_big_placement(raster: &bigfont::Raster, orp: usize, avail: usize) -> Option<(usize, usize)> {
+    let total = raster.width();
+    if total > avail {
+        return None;
+    }
+    let (fx, fw) = raster.glyphs.get(orp).copied().unwrap_or((0, 0));
+    let focus_center = fx + fw / 2;
+    let pivot = avail * 2 / 5;
+    let origin = pivot.saturating_sub(focus_center).min(avail - total);
+    Some((origin, origin + focus_center))
+}
 
-    let state_label = if app.rsvp_playing { "PLAY" } else { "PAUSE" };
-    let default_status = format!(
-        " RSVP[{state_label}] {}WPM f/x:wpm z/c:±10 Spc:play r:exit",
-        app.config.wpm
-    );
-    frame.render_widget(
-        Paragraph::new(status_bar_text(app, default_status))
-            .style(Style::default().bg(theme.status_bg).fg(theme.status_fg)),
-        footer_area,
-    );
+/// Draw `word` in the big quadrant font. Returns the guide column (relative to `area.x`),
+/// or `None` if the word can't be shown big (unsupported characters or too wide).
+fn draw_rsvp_big_word(
+    frame: &mut Frame,
+    app: &App,
+    word: &str,
+    orp: usize,
+    area: Rect,
+) -> Option<usize> {
+    let theme = app.theme();
+    let avail = usize::from(area.width) * 2;
+    let raster = bigfont::rasterize_fit(word, avail)?;
+    let (origin, focus_center) = rsvp_big_placement(&raster, orp, avail)?;
+
+    let normal = Style::default().fg(theme.fg);
+    let focus = Style::default().fg(theme.accent);
+    let buf = frame.buffer_mut();
+    for cy in 0..area.height {
+        for cx in 0..area.width {
+            let x0 = (usize::from(cx) * 2).checked_sub(origin);
+            let x1 = (usize::from(cx) * 2 + 1).checked_sub(origin);
+            let r0 = usize::from(cy) * 2;
+            let bit = |x: Option<usize>, r: usize, b: u8| {
+                if x.is_some_and(|x| raster.lit(x, r)) {
+                    b
+                } else {
+                    0
+                }
+            };
+            let ch = bigfont::quadrant(
+                bit(x0, r0, bigfont::TL)
+                    | bit(x1, r0, bigfont::TR)
+                    | bit(x0, r0 + 1, bigfont::BL)
+                    | bit(x1, r0 + 1, bigfont::BR),
+            );
+            if ch == ' ' {
+                continue;
+            }
+            // GAP between glyphs guarantees a cell never mixes two glyphs.
+            let owner = x0
+                .and_then(|x| raster.owner(x))
+                .or_else(|| x1.and_then(|x| raster.owner(x)));
+            let style = if owner == Some(orp) { focus } else { normal };
+            if let Some(cell) = buf.cell_mut((area.x + cx, area.y + cy)) {
+                cell.set_char(ch).set_style(style);
+            }
+        }
+    }
+    Some(focus_center / 2)
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {

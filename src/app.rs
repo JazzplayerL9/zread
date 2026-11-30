@@ -1,3 +1,4 @@
+use crate::bigfont;
 use crate::book::{peek_book_metadata, Book};
 use crate::catalog::{download_book, search_catalog, CatalogBook};
 use crate::config::Config;
@@ -2357,6 +2358,12 @@ impl App {
         self.rsvp_words.clear();
         let mut start_word_idx = 0usize;
         let mut found_start = false;
+        // Sub-pixel columns available to the big RSVP font (2 per terminal column).
+        let big_width = if self.last_size.0 == 0 {
+            usize::MAX
+        } else {
+            usize::from(self.last_size.0) * 2
+        };
 
         for (ch_idx, chapter) in book.chapters.iter().enumerate() {
             for (p_idx, para) in chapter.paragraphs.iter().enumerate() {
@@ -2368,8 +2375,13 @@ impl App {
                         start_word_idx = self.rsvp_words.len();
                         found_start = true;
                     }
-                    self.rsvp_words
-                        .push((word.to_string(), ch_idx, p_idx, offset));
+                    let clean: String =
+                        word.chars().filter(|&c| !bigfont::is_invisible(c)).collect();
+                    if !clean.is_empty() {
+                        for chunk in bigfont::split_to_fit(clean, big_width) {
+                            self.rsvp_words.push((chunk, ch_idx, p_idx, offset));
+                        }
+                    }
                     offset += word.chars().count() + 1;
                 }
             }
@@ -2407,6 +2419,15 @@ impl App {
     fn handle_rsvp_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('r' | 'q') => self.exit_rsvp(),
+            KeyCode::Char('s') => {
+                self.config.rsvp_big_font = !self.config.rsvp_big_font;
+                self.save_config();
+                self.set_toast(if self.config.rsvp_big_font {
+                    "RSVP font: Big"
+                } else {
+                    "RSVP font: Normal"
+                });
+            }
             KeyCode::Char(' ') => {
                 self.rsvp_playing = !self.rsvp_playing;
                 self.rsvp_last_tick = Instant::now();
