@@ -1307,7 +1307,7 @@ fn draw_help(frame: &mut Frame, app: &mut App, area: Rect) {
         Line::from(" Space         : Pause / Resume RSVP"),
         Line::from(" f/x or +/-    : RSVP WPM (+/- 20)"),
         Line::from(" z / c         : RSVP skip -/+10 words"),
-        Line::from(" s             : RSVP big / normal font"),
+        Line::from(" s             : RSVP size (S/M/L)"),
         Line::from(" z / Esc       : Back out of overlay"),
         Line::from(" Hold Esc / Q  : Save & Quit"),
     ];
@@ -1341,9 +1341,6 @@ fn rsvp_orp(len: usize) -> usize {
     }
 }
 
-/// Minimum terminal height for big RSVP text: guides + big line + footer.
-const RSVP_BIG_MIN_ROWS: u16 = bigfont::CELL_ROWS + 3;
-
 fn draw_rsvp(frame: &mut Frame, app: &App, area: Rect) {
     let theme = app.theme();
     let word = app
@@ -1352,8 +1349,8 @@ fn draw_rsvp(frame: &mut Frame, app: &App, area: Rect) {
         .map_or("", |(w, _, _, _)| w.as_str());
     let orp = rsvp_orp(word.chars().count());
 
-    let big = app.config.rsvp_big_font && area.height >= RSVP_BIG_MIN_ROWS;
-    let word_rows = if big { bigfont::CELL_ROWS } else { 1 };
+    let font = bigfont::for_size(app.config.rsvp_font, area.height);
+    let word_rows = font.map_or(1, bigfont::Font::cell_rows);
     let [_, top_guide, word_area, bot_guide, _, footer_area] = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -1366,9 +1363,8 @@ fn draw_rsvp(frame: &mut Frame, app: &App, area: Rect) {
         ])
         .areas(area);
 
-    let rendered_big = big
-        .then(|| draw_rsvp_big_word(frame, app, word, orp, word_area))
-        .flatten();
+    let rendered_big =
+        font.and_then(|font| draw_rsvp_big_word(frame, app, font, word, orp, word_area));
     let guide_col = rendered_big.unwrap_or_else(|| {
         // Normal-size text: centered vertically within the word area.
         let mid = Rect {
@@ -1465,13 +1461,14 @@ fn rsvp_big_placement(raster: &bigfont::Raster, orp: usize, avail: usize) -> Opt
 fn draw_rsvp_big_word(
     frame: &mut Frame,
     app: &App,
+    font: &bigfont::Font,
     word: &str,
     orp: usize,
     area: Rect,
 ) -> Option<usize> {
     let theme = app.theme();
     let avail = usize::from(area.width) * 2;
-    let raster = bigfont::rasterize_fit(word, avail)?;
+    let raster = font.rasterize_fit(word, avail)?;
     let (origin, focus_center) = rsvp_big_placement(&raster, orp, avail)?;
 
     let normal = Style::default().fg(theme.fg);

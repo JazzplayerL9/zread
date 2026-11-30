@@ -1,22 +1,76 @@
-//! Large bitmap font for RSVP mode, rendered with Unicode quadrant block characters.
+//! Big bitmap fonts for RSVP mode, rendered with Unicode quadrant block characters.
 //!
 //! Each terminal cell is split into a 2×2 grid of "sub-pixels" and drawn with one of the
 //! 16 quadrant glyphs (`▘▝▀▖▌▞▛▗▚▐▜▄▙▟█`). On the Cardputer Zero a cell is about 7×15 px,
-//! so a sub-pixel is roughly 3.5×7.5 px. The glyphs therefore use 2-sub-pixel-wide vertical
-//! stems and 1-sub-pixel-tall horizontal strokes, which gives visually even stroke weight.
+//! so a sub-pixel is roughly 3.5×7.5 px. Vertical resolution is the scarce resource: the
+//! smallest legible lowercase needs 4 sub-pixel rows, which fixes how small "medium" can go.
 //!
-//! Glyph grid: [`ROWS`] sub-pixel rows. Rows 0–6 hold capitals / ascenders, rows 2–6 the
-//! x-height, rows 7–8 descenders. Row 0 doubles as the accent row for lowercase letters.
+//! * [`LARGE`]: 9-row grid (caps rows 0–6, x-height rows 2–6, descenders 7–8, lowercase
+//!   accents in row 0). 2-sub-pixel stems with 1-row horizontal strokes for even weight.
+//! * [`MEDIUM`]: 7-row grid (caps rows 0–4, x-height rows 1–4, descenders 5–6), 1-sub-pixel
+//!   stems, roughly two thirds the width. No accent row, so accents are dropped.
+//!
 //! Glyphs are proportional; [`GAP`] blank sub-pixel columns separate adjacent glyphs, which
 //! also guarantees that no terminal cell contains pixels from two different glyphs (so a
 //! single glyph, like the RSVP focus letter, can be colored independently).
 
-/// Sub-pixel rows per glyph (rendered into `ceil(ROWS / 2)` terminal rows).
-pub const ROWS: usize = 9;
-/// Terminal rows occupied by one line of big text.
-pub const CELL_ROWS: u16 = ROWS.div_ceil(2) as u16;
+use crate::config::RsvpFont;
+
+/// Terminal rows RSVP needs besides the word itself: two guide rows and the status bar.
+const RSVP_CHROME_ROWS: u16 = 3;
+
+/// Font to use for `size` on a terminal `rows` tall: steps down Large → Medium → `None`
+/// (normal text) when the screen is too short for the requested size.
+pub fn for_size(size: RsvpFont, rows: u16) -> Option<&'static Font> {
+    let candidates: &[&'static Font] = match size {
+        RsvpFont::Small => &[],
+        RsvpFont::Medium => &[&MEDIUM],
+        RsvpFont::Large => &[&LARGE, &MEDIUM],
+    };
+    candidates
+        .iter()
+        .copied()
+        .find(|f| rows >= f.cell_rows() + RSVP_CHROME_ROWS)
+}
+
 /// Blank sub-pixel columns between glyphs.
 pub const GAP: usize = 1;
+
+/// Number of condensing levels tried by [`Font::rasterize_fit`] after the regular width.
+pub const MAX_CONDENSE: u8 = 2;
+
+/// Minimum lit rows for a column to count as part of a vertical stem when condensing.
+const STEM_MIN_ROWS: u32 = 4;
+
+type GlyphTable = &'static [(char, &'static [&'static str])];
+
+/// A bitmap font drawn with quadrant blocks.
+#[derive(Debug)]
+pub struct Font {
+    /// Sub-pixel rows per glyph.
+    rows: usize,
+    /// Whether lowercase accents are drawn (needs a free row above the x-height).
+    accents: bool,
+    /// Widest glyph in `glyphs` (accents never widen a glyph).
+    max_glyph_width: usize,
+    glyphs: GlyphTable,
+}
+
+/// Large RSVP font: ~52 px capitals on the Cardputer Zero.
+pub static LARGE: Font = Font {
+    rows: 9,
+    accents: true,
+    max_glyph_width: 10,
+    glyphs: LARGE_GLYPHS,
+};
+
+/// Medium RSVP font: ~37 px capitals, narrower and lighter than [`LARGE`].
+pub static MEDIUM: Font = Font {
+    rows: 7,
+    accents: false,
+    max_glyph_width: 6,
+    glyphs: MEDIUM_GLYPHS,
+};
 
 /// A rasterized word: a column-major sub-pixel bitmap plus per-glyph column spans.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,25 +94,136 @@ impl Raster {
     }
 
     pub fn lit(&self, x: usize, row: usize) -> bool {
-        row < ROWS && self.columns.get(x).is_some_and(|c| c & (1 << row) != 0)
+        row < 16 && self.columns.get(x).is_some_and(|c| c & (1 << row) != 0)
     }
 }
 
-/// Number of condensing levels tried by [`rasterize_fit`] after the regular width.
-pub const MAX_CONDENSE: u8 = 2;
+impl Font {
+    /// Terminal rows occupied by one line of text in this font.
+    pub fn cell_rows(&self) -> u16 {
+        self.rows.div_ceil(2) as u16
+    }
 
-/// Rasterize `word`. Returns `None` if any character has no big glyph.
-#[cfg(test)]
-pub fn rasterize(word: &str) -> Option<Raster> {
-    rasterize_condensed(word, 0)
-}
+    /// Rasterize `word` at full width. Returns `None` if any character has no glyph.
+    #[cfg(test)]
+    pub fn rasterize(&self, word: &str) -> Option<Raster> {
+        self.rasterize_condensed(word, 0)
+    }
 
-/// Rasterize `word` at the widest condensing level whose result is at most `max_width`
-/// sub-pixel columns. Height never changes, so long words stay big, just narrower.
-pub fn rasterize_fit(word: &str, max_width: usize) -> Option<Raster> {
-    (0..=MAX_CONDENSE)
-        .map_while(|level| rasterize_condensed(word, level))
-        .find(|r| r.width() <= max_width)
+    /// Rasterize `word` at the widest condensing level whose result is at most `max_width`
+    /// sub-pixel columns. Height never changes, so long words stay big, just narrower.
+    pub fn rasterize_fit(&self, word: &str, max_width: usize) -> Option<Raster> {
+        (0..=MAX_CONDENSE)
+            .map_while(|level| self.rasterize_condensed(word, level))
+            .find(|r| r.width() <= max_width)
+    }
+
+    /// Rasterize with glyphs narrowed by `level` (see [`condense`]).
+    pub fn rasterize_condensed(&self, word: &str, level: u8) -> Option<Raster> {
+        let mut columns = Vec::new();
+        let mut glyphs = Vec::new();
+        for (i, ch) in word.chars().enumerate() {
+            let cols = condense(self.glyph_columns(ch)?, level);
+            if i > 0 {
+                columns.extend(std::iter::repeat_n(0u16, GAP));
+            }
+            glyphs.push((columns.len(), cols.len()));
+            columns.extend(cols);
+        }
+        Some(Raster { columns, glyphs })
+    }
+
+    /// Split `word` into RSVP chunks that each fit in `max_width` sub-pixel columns at some
+    /// condensing level. Words that already fit, or contain characters without glyphs
+    /// (which are shown at normal size anyway), are returned whole.
+    ///
+    /// Splits first after dashes (`Brigadier-` `General`, `ourselves—` `that`), merging
+    /// neighbouring pieces back together while they still fit; any piece that is still too
+    /// wide is broken into hyphenated chunks (`Vondervotte-` `imittiss.`).
+    ///
+    /// This runs for every word of a book when RSVP starts, so the common cases (short
+    /// words, words that fit at full width, unsupported characters) skip rasterizing.
+    pub fn split_to_fit(&self, word: String, max_width: usize) -> Vec<String> {
+        let n = word.chars().count();
+        if n * (self.max_glyph_width + GAP) <= max_width + GAP {
+            return vec![word];
+        }
+        match self.plain_width(&word) {
+            Some(w) if w > max_width => {}
+            _ => return vec![word],
+        }
+        let fits = |s: &str| self.rasterize_fit(s, max_width).is_some();
+        if fits(&word) {
+            return vec![word];
+        }
+
+        let mut pieces: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        for ch in word.chars() {
+            cur.push(ch);
+            if matches!(ch, '-' | '–' | '—') && cur.chars().count() > 1 {
+                pieces.push(std::mem::take(&mut cur));
+            }
+        }
+        if !cur.is_empty() {
+            pieces.push(cur);
+        }
+
+        let mut out: Vec<String> = Vec::new();
+        for piece in pieces {
+            if let Some(last) = out.last_mut() {
+                let joined = format!("{last}{piece}");
+                if fits(&joined) {
+                    *last = joined;
+                    continue;
+                }
+            }
+            if fits(&piece) {
+                out.push(piece);
+            } else {
+                out.extend(break_hyphenated(&piece, &fits));
+            }
+        }
+        out
+    }
+
+    /// Uncondensed width of `word` without allocating, or `None` if a character is unsupported.
+    fn plain_width(&self, word: &str) -> Option<usize> {
+        let mut total = 0usize;
+        for (i, ch) in word.chars().enumerate() {
+            let ch = fold_typography(ch);
+            let rows = self
+                .lookup(ch)
+                .or_else(|| decompose(ch).and_then(|(base, _)| self.lookup(base)))?;
+            total += rows.first().map_or(0, |r| r.len()) + if i > 0 { GAP } else { 0 };
+        }
+        Some(total)
+    }
+
+    /// Columns for one character (handles typographic folding and accents).
+    fn glyph_columns(&self, ch: char) -> Option<Vec<u16>> {
+        let ch = fold_typography(ch);
+        if let Some(rows) = self.lookup(ch) {
+            return Some(to_columns(rows, None));
+        }
+        let (base, accent) = decompose(ch)?;
+        if !self.accents {
+            // No accent row: show the plain letter (with its dot, for the i family).
+            let base = if base == 'ı' { 'i' } else { base };
+            return self.lookup(base).map(|rows| to_columns(rows, None));
+        }
+        let rows = self.lookup(base)?;
+        // Uppercase letters have no headroom for an accent row; render them plain.
+        let accent = if base.is_lowercase() { accent } else { None };
+        Some(to_columns(rows, accent))
+    }
+
+    fn lookup(&self, ch: char) -> Option<&'static [&'static str]> {
+        self.glyphs
+            .iter()
+            .find(|(c, _)| *c == ch)
+            .map(|(_, rows)| *rows)
+    }
 }
 
 /// True for invisible formatting characters (BOM / zero-width joiners, variation selectors,
@@ -68,74 +233,6 @@ pub fn is_invisible(ch: char) -> bool {
         ch,
         '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{2060}'..='\u{2064}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}'
     )
-}
-
-/// Split `word` into RSVP chunks that each fit in `max_width` sub-pixel columns at some
-/// condensing level. Words that already fit, or contain characters without big glyphs
-/// (which are shown at normal size anyway), are returned whole.
-///
-/// Splits first after dashes (`Brigadier-` `General`, `ourselves—` `that`), merging
-/// neighbouring pieces back together while they still fit; any piece that is still too
-/// wide is broken into hyphenated chunks (`Vondervotte-` `imittiss.`).
-///
-/// This runs for every word of a book when RSVP starts, so the common cases (short words,
-/// words that fit at full width, unsupported characters) are answered without rasterizing.
-pub fn split_to_fit(word: String, max_width: usize) -> Vec<String> {
-    let n = word.chars().count();
-    if n * (MAX_GLYPH_WIDTH + GAP) <= max_width + GAP {
-        return vec![word];
-    }
-    match plain_width(&word) {
-        Some(w) if w > max_width => {}
-        _ => return vec![word],
-    }
-    let fits = |s: &str| rasterize_fit(s, max_width).is_some();
-    if fits(&word) {
-        return vec![word];
-    }
-
-    let mut pieces: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    for ch in word.chars() {
-        cur.push(ch);
-        if matches!(ch, '-' | '–' | '—') && cur.chars().count() > 1 {
-            pieces.push(std::mem::take(&mut cur));
-        }
-    }
-    if !cur.is_empty() {
-        pieces.push(cur);
-    }
-
-    let mut out: Vec<String> = Vec::new();
-    for piece in pieces {
-        if let Some(last) = out.last_mut() {
-            let joined = format!("{last}{piece}");
-            if fits(&joined) {
-                *last = joined;
-                continue;
-            }
-        }
-        if fits(&piece) {
-            out.push(piece);
-        } else {
-            out.extend(break_hyphenated(&piece, &fits));
-        }
-    }
-    out
-}
-
-/// Widest glyph in [`GLYPHS`] (accents never widen a glyph).
-const MAX_GLYPH_WIDTH: usize = 10;
-
-/// Uncondensed width of `word` without allocating, or `None` if a character is unsupported.
-fn plain_width(word: &str) -> Option<usize> {
-    let mut total = 0usize;
-    for (i, ch) in word.chars().enumerate() {
-        let ch = fold_typography(ch);
-        let rows = lookup(ch).or_else(|| decompose(ch).and_then(|(base, _)| lookup(base)))?;
-        total += rows.first().map_or(0, |r| r.len()) + if i > 0 { GAP } else { 0 };
-    }
-    Some(total)
 }
 
 /// Break a dash-free word into the longest `prefix-` chunks that fit, with the last chunk
@@ -157,21 +254,6 @@ fn break_hyphenated(word: &str, fits: &dyn Fn(&str) -> bool) -> Vec<String> {
         rest.drain(..take);
     }
     out
-}
-
-/// Rasterize with glyphs narrowed by `level` (see [`condense`]).
-pub fn rasterize_condensed(word: &str, level: u8) -> Option<Raster> {
-    let mut columns = Vec::new();
-    let mut glyphs = Vec::new();
-    for (i, ch) in word.chars().enumerate() {
-        let cols = condense(glyph_columns(ch)?, level);
-        if i > 0 {
-            columns.extend(std::iter::repeat_n(0u16, GAP));
-        }
-        glyphs.push((columns.len(), cols.len()));
-        columns.extend(cols);
-    }
-    Some(Raster { columns, glyphs })
 }
 
 /// Narrow a glyph without changing its height.
@@ -199,9 +281,6 @@ fn condense(cols: Vec<u16>, level: u8) -> Vec<u16> {
     }
     out
 }
-
-/// Minimum lit rows for a column to count as part of a vertical stem when condensing.
-const STEM_MIN_ROWS: u32 = 4;
 
 /// Quadrant bit for the top-left sub-pixel of a cell.
 pub const TL: u8 = 1;
@@ -231,23 +310,10 @@ enum Accent {
     Cedilla,
 }
 
-/// Columns for one character (handles typographic folding and accents).
-fn glyph_columns(ch: char) -> Option<Vec<u16>> {
-    let ch = fold_typography(ch);
-    if let Some(rows) = lookup(ch) {
-        return Some(to_columns(rows, None));
-    }
-    let (base, accent) = decompose(ch)?;
-    let rows = lookup(base)?;
-    // Uppercase letters have no headroom for an accent row; render them plain.
-    let accent = if base.is_ascii_lowercase() { accent } else { None };
-    Some(to_columns(rows, accent))
-}
-
 fn to_columns(rows: &[&str], accent: Option<Accent>) -> Vec<u16> {
     let width = rows.iter().map(|r| r.len()).max().unwrap_or(0);
     let mut cols = vec![0u16; width];
-    for (r, row) in rows.iter().enumerate().take(ROWS) {
+    for (r, row) in rows.iter().enumerate().take(16) {
         for (x, b) in row.bytes().enumerate() {
             if b == b'#' {
                 if let Some(c) = cols.get_mut(x) {
@@ -341,17 +407,11 @@ fn decompose(ch: char) -> Option<(char, Option<Accent>)> {
     Some((base, Some(accent)))
 }
 
-fn lookup(ch: char) -> Option<&'static [&'static str]> {
-    GLYPHS
-        .iter()
-        .find(|(c, _)| *c == ch)
-        .map(|(_, rows)| *rows)
-}
+// Glyph tables. Rows run top to bottom starting at row 0; omitted trailing rows are blank.
+// `#` = lit sub-pixel, `.` = unlit. Every row of a glyph must have the same length.
 
-/// Glyph table. Rows run top to bottom starting at row 0; omitted trailing rows are blank.
-/// `#` = lit sub-pixel, `.` = unlit. Every row of a glyph must have the same length.
 #[rustfmt::skip]
-const GLYPHS: &[(char, &[&str])] = &[
+const LARGE_GLYPHS: GlyphTable = &[
     (' ', &["...."]),
     // ---- Uppercase -------------------------------------------------------------------
     ('A', &[".####.", "##..##", "##..##", "######", "##..##", "##..##", "##..##"]),
@@ -449,13 +509,114 @@ const GLYPHS: &[(char, &[&str])] = &[
     ('@', &[".####.", "##..##", "##.###", "##.###", "##.##.", "##....", ".####."]),
 ];
 
+#[rustfmt::skip]
+const MEDIUM_GLYPHS: GlyphTable = &[
+    (' ', &["..."]),
+    // ---- Uppercase -------------------------------------------------------------------
+    ('A', &[".##.", "#..#", "####", "#..#", "#..#"]),
+    ('B', &["###.", "#..#", "###.", "#..#", "###."]),
+    ('C', &[".###", "#...", "#...", "#...", ".###"]),
+    ('D', &["###.", "#..#", "#..#", "#..#", "###."]),
+    ('E', &["####", "#...", "###.", "#...", "####"]),
+    ('F', &["####", "#...", "###.", "#...", "#..."]),
+    ('G', &[".###", "#...", "#.##", "#..#", ".###"]),
+    ('H', &["#..#", "#..#", "####", "#..#", "#..#"]),
+    ('I', &["###", ".#.", ".#.", ".#.", "###"]),
+    ('J', &["..##", "...#", "...#", "#..#", ".##."]),
+    ('K', &["#..#", "#.#.", "##..", "#.#.", "#..#"]),
+    ('L', &["#...", "#...", "#...", "#...", "####"]),
+    ('M', &["#...#", "##.##", "#.#.#", "#...#", "#...#"]),
+    ('N', &["#..#", "##.#", "#.##", "#..#", "#..#"]),
+    ('O', &[".##.", "#..#", "#..#", "#..#", ".##."]),
+    ('P', &["###.", "#..#", "###.", "#...", "#..."]),
+    ('Q', &[".##.", "#..#", "#..#", "#.#.", ".#.#"]),
+    ('R', &["###.", "#..#", "###.", "#.#.", "#..#"]),
+    ('S', &[".###", "#...", ".##.", "...#", "###."]),
+    ('T', &["###", ".#.", ".#.", ".#.", ".#."]),
+    ('U', &["#..#", "#..#", "#..#", "#..#", ".##."]),
+    ('V', &["#...#", "#...#", ".#.#.", ".#.#.", "..#.."]),
+    ('W', &["#...#", "#...#", "#.#.#", "##.##", "#...#"]),
+    ('X', &["#..#", "#..#", ".##.", "#..#", "#..#"]),
+    ('Y', &["#.#", "#.#", ".#.", ".#.", ".#."]),
+    ('Z', &["####", "..#.", ".#..", "#...", "####"]),
+    // ---- Lowercase -------------------------------------------------------------------
+    ('a', &["....", ".###", "#..#", "#..#", ".###"]),
+    ('b', &["#...", "###.", "#..#", "#..#", "###."]),
+    ('c', &["....", ".###", "#...", "#...", ".###"]),
+    ('d', &["...#", ".###", "#..#", "#..#", ".###"]),
+    ('e', &["....", ".##.", "####", "#...", ".###"]),
+    ('f', &["..##", ".#..", "###.", ".#..", ".#.."]),
+    ('g', &["....", ".###", "#..#", "#..#", ".###", "...#", ".##."]),
+    ('h', &["#...", "###.", "#..#", "#..#", "#..#"]),
+    ('i', &["#", ".", "#", "#", "#"]),
+    ('ı', &[".", "#", "#", "#", "#"]),
+    ('j', &["..#", "...", "..#", "..#", "..#", "..#", "##."]),
+    ('k', &["#...", "#.#.", "##..", "#.#.", "#..#"]),
+    ('l', &["#.", "#.", "#.", "#.", ".#"]),
+    ('m', &[".....", "####.", "#.#.#", "#.#.#", "#.#.#"]),
+    ('n', &["....", "###.", "#..#", "#..#", "#..#"]),
+    ('o', &["....", ".##.", "#..#", "#..#", ".##."]),
+    ('p', &["....", "###.", "#..#", "#..#", "###.", "#...", "#..."]),
+    ('q', &["....", ".###", "#..#", "#..#", ".###", "...#", "...#"]),
+    ('r', &["....", "#.##", "##..", "#...", "#..."]),
+    ('s', &["....", ".###", "##..", "..##", "###."]),
+    ('t', &[".#..", "###.", ".#..", ".#..", "..##"]),
+    ('u', &["....", "#..#", "#..#", "#..#", ".###"]),
+    ('v', &[".....", "#...#", "#...#", ".#.#.", "..#.."]),
+    ('w', &[".....", "#...#", "#.#.#", "#.#.#", ".#.#."]),
+    ('x', &["....", "#..#", ".##.", ".##.", "#..#"]),
+    ('y', &["....", "#..#", "#..#", "#..#", ".###", "...#", ".##."]),
+    ('z', &["....", "####", "..#.", ".#..", "####"]),
+    // ---- Digits ----------------------------------------------------------------------
+    ('0', &[".##.", "#.##", "##.#", "#..#", ".##."]),
+    ('1', &[".#.", "##.", ".#.", ".#.", "###"]),
+    ('2', &["###.", "...#", ".##.", "#...", "####"]),
+    ('3', &["###.", "...#", ".##.", "...#", "###."]),
+    ('4', &["#..#", "#..#", "####", "...#", "...#"]),
+    ('5', &["####", "#...", "###.", "...#", "###."]),
+    ('6', &[".##.", "#...", "###.", "#..#", ".##."]),
+    ('7', &["####", "...#", "..#.", ".#..", ".#.."]),
+    ('8', &[".##.", "#..#", ".##.", "#..#", ".##."]),
+    ('9', &[".##.", "#..#", ".###", "...#", ".##."]),
+    // ---- Punctuation -----------------------------------------------------------------
+    ('.', &[".", ".", ".", ".", "#"]),
+    (',', &[".", ".", ".", ".", "#", "#"]),
+    (':', &[".", ".", "#", ".", "#"]),
+    (';', &[".", ".", "#", ".", "#", "#"]),
+    ('!', &["#", "#", "#", ".", "#"]),
+    ('?', &["###.", "...#", ".##.", "....", ".#.."]),
+    ('\'', &["#", "#"]),
+    ('"', &["#.#", "#.#"]),
+    ('-', &["...", "...", "###"]),
+    ('–', &["....", "....", "####"]),
+    ('—', &["......", "......", "######"]),
+    ('…', &[".....", ".....", ".....", ".....", "#.#.#"]),
+    ('·', &[".", ".", "#"]),
+    ('(', &[".#", "#.", "#.", "#.", "#.", ".#"]),
+    (')', &["#.", ".#", ".#", ".#", ".#", "#."]),
+    ('[', &["##", "#.", "#.", "#.", "#.", "##"]),
+    (']', &["##", ".#", ".#", ".#", ".#", "##"]),
+    ('/', &["...#", "..#.", ".#..", ".#..", "#..."]),
+    ('*', &["...", "#.#", ".#.", "#.#"]),
+    ('+', &["...", ".#.", "###", ".#."]),
+    ('=', &["...", "###", "...", "###"]),
+    ('_', &["...", "...", "...", "...", "...", "###"]),
+    ('&', &[".#..", "#.#.", ".#..", "#.##", ".##."]),
+    ('%', &["#..#", "..#.", ".#..", "#...", "#..#"]),
+    ('#', &[".#.#", "####", ".#.#", "####", ".#.#"]),
+    ('$', &[".###", "##..", ".##.", "..##", "###."]),
+    ('@', &[".##.", "#..#", "#.##", "#...", ".###"]),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const FONTS: [&Font; 2] = [&LARGE, &MEDIUM];
+
     /// Render a raster as ASCII art (for assertions and eyeballing with `--nocapture`).
-    fn ascii(r: &Raster) -> Vec<String> {
-        (0..ROWS)
+    fn ascii(font: &Font, r: &Raster) -> Vec<String> {
+        (0..font.rows)
             .map(|row| {
                 (0..r.width())
                     .map(|x| if r.lit(x, row) { '#' } else { '.' })
@@ -465,86 +626,118 @@ mod tests {
     }
 
     #[test]
-    fn glyph_table_is_well_formed() {
-        let mut seen = std::collections::HashSet::new();
-        for (ch, rows) in GLYPHS {
-            assert!(seen.insert(*ch), "duplicate glyph {ch:?}");
-            assert!(!rows.is_empty() && rows.len() <= ROWS, "bad row count for {ch:?}");
-            let w = rows.first().map_or(0, |r| r.len());
-            assert!(w > 0 && w <= MAX_GLYPH_WIDTH, "bad width for glyph {ch:?}");
-            for row in *rows {
-                assert_eq!(row.len(), w, "ragged row in {ch:?}");
-                assert!(row.bytes().all(|b| b == b'#' || b == b'.'), "bad byte in {ch:?}");
+    fn glyph_tables_are_well_formed_and_cover_the_same_characters() {
+        for font in FONTS {
+            let mut seen = std::collections::HashSet::new();
+            for (ch, rows) in font.glyphs {
+                assert!(seen.insert(*ch), "duplicate glyph {ch:?}");
+                assert!(!rows.is_empty() && rows.len() <= font.rows, "bad row count for {ch:?}");
+                let w = rows.first().map_or(0, |r| r.len());
+                assert!(w > 0 && w <= font.max_glyph_width, "bad width for glyph {ch:?}");
+                for row in *rows {
+                    assert_eq!(row.len(), w, "ragged row in {ch:?}");
+                    assert!(row.bytes().all(|b| b == b'#' || b == b'.'), "bad byte in {ch:?}");
+                }
+            }
+            for ch in ('a'..='z').chain('A'..='Z').chain('0'..='9') {
+                assert!(font.lookup(ch).is_some(), "missing {ch:?}");
             }
         }
-        for ch in ('a'..='z').chain('A'..='Z').chain('0'..='9') {
-            assert!(lookup(ch).is_some(), "missing {ch:?}");
+        let large: Vec<char> = LARGE.glyphs.iter().map(|(c, _)| *c).collect();
+        let medium: Vec<char> = MEDIUM.glyphs.iter().map(|(c, _)| *c).collect();
+        assert_eq!(large, medium);
+        assert_eq!((LARGE.cell_rows(), MEDIUM.cell_rows()), (5, 4));
+    }
+
+    #[test]
+    fn medium_is_narrower_than_large() {
+        for word in ["reading", "Metempsychosis.", "THE", "minimum"] {
+            let l = LARGE.rasterize(word).map(|r| r.width());
+            let m = MEDIUM.rasterize(word).map(|r| r.width());
+            assert!(m < l, "{word}: medium {m:?} vs large {l:?}");
         }
     }
 
     #[test]
     fn rasterize_spacing_and_ownership() {
-        let r = rasterize("Hi").unwrap_or_else(|| Raster { columns: vec![], glyphs: vec![] });
+        let r = LARGE.rasterize("Hi").unwrap_or_else(|| Raster { columns: vec![], glyphs: vec![] });
         assert_eq!(r.glyphs, vec![(0, 6), (7, 2)]);
         assert_eq!(r.width(), 9);
         assert_eq!(r.owner(6), None);
         assert_eq!(r.owner(7), Some(1));
         assert!(r.lit(0, 0) && !r.lit(6, 3) && r.lit(7, 0));
+        let m = MEDIUM.rasterize("Hi").map(|r| r.glyphs);
+        assert_eq!(m, Some(vec![(0, 4), (5, 1)]));
     }
 
     #[test]
     fn unsupported_characters_reject_whole_word() {
-        assert!(rasterize("日本").is_none());
-        assert!(rasterize("straße").is_none());
-        assert!(rasterize("").is_some_and(|r| r.width() == 0));
+        for font in FONTS {
+            assert!(font.rasterize("日本").is_none());
+            assert!(font.rasterize("straße").is_none());
+            assert!(font.rasterize("").is_some_and(|r| r.width() == 0));
+        }
     }
 
     #[test]
     fn typography_and_accents_fold() {
-        assert_eq!(rasterize("don\u{2019}t"), rasterize("don't"));
-        assert_eq!(rasterize("\u{201C}a\u{201D}"), rasterize("\"a\""));
-        let plain = rasterize("e").map(|r| ascii(&r));
-        let acute = rasterize("é").map(|r| ascii(&r));
+        for font in FONTS {
+            assert_eq!(font.rasterize("don\u{2019}t"), font.rasterize("don't"));
+            assert_eq!(font.rasterize("\u{201C}a\u{201D}"), font.rasterize("\"a\""));
+            assert!(font.rasterize("être").is_some() && font.rasterize("Bruyère").is_some());
+            let cap = font.rasterize("É").map(|r| ascii(font, &r));
+            assert_eq!(cap, font.rasterize("E").map(|r| ascii(font, &r)));
+        }
+        // Large draws lowercase accents in row 0 and leaves the body untouched.
+        let plain = LARGE.rasterize("e").map(|r| ascii(&LARGE, &r));
+        let acute = LARGE.rasterize("é").map(|r| ascii(&LARGE, &r));
         assert_ne!(plain, acute);
         assert_eq!(acute.as_ref().and_then(|a| a.first()).map(String::as_str), Some("...##."));
-        // Body rows are unchanged by an accent.
         assert_eq!(
             plain.as_ref().and_then(|a| a.get(2..)),
             acute.as_ref().and_then(|a| a.get(2..))
         );
-        assert_eq!(rasterize("É").map(|r| ascii(&r)), rasterize("E").map(|r| ascii(&r)));
-        assert!(rasterize("être").is_some() && rasterize("Bruyère").is_some());
-        let garcon = rasterize("garçon");
+        // The i family uses the dotless body plus the accent.
+        let i_acute = LARGE.rasterize("í").map(|r| ascii(&LARGE, &r));
+        assert_eq!(i_acute.as_ref().and_then(|a| a.first()).map(String::as_str), Some("..##"));
+        let garcon = LARGE.rasterize("garçon");
         let cedilla_x = garcon.as_ref().and_then(|r| r.glyphs.get(3)).map(|g| g.0 + 2);
         assert!(garcon.is_some_and(|r| cedilla_x.is_some_and(|x| r.lit(x, 7))));
+        // Medium has no accent row: accented letters render as their base letter.
+        assert_eq!(MEDIUM.rasterize("é"), MEDIUM.rasterize("e"));
+        assert_eq!(MEDIUM.rasterize("ï"), MEDIUM.rasterize("i"));
+        assert_eq!(MEDIUM.rasterize("ç"), MEDIUM.rasterize("c"));
     }
 
     #[test]
     fn condensing_narrows_without_changing_height() {
-        let words = ["Metempsychosis.", "HELLO", "mummy", "—"];
-        for w in words {
+        for word in ["Metempsychosis.", "HELLO", "mummy", "—"] {
             let widths: Vec<usize> = (0..=MAX_CONDENSE)
-                .filter_map(|l| rasterize_condensed(w, l).map(|r| r.width()))
+                .filter_map(|l| LARGE.rasterize_condensed(word, l).map(|r| r.width()))
                 .collect();
-            assert!(widths.windows(2).all(|p| p.get(1) <= p.first()), "{w}: {widths:?}");
-            assert!(widths.last() < widths.first(), "{w} never narrowed: {widths:?}");
+            assert!(widths.windows(2).all(|p| p.get(1) <= p.first()), "{word}: {widths:?}");
+            assert!(widths.last() < widths.first(), "{word} never narrowed: {widths:?}");
         }
         // Doubled stems merge: H `##..##` → `#..#`.
-        let h = rasterize_condensed("H", 1).map(|r| ascii(&r));
+        let h = LARGE.rasterize_condensed("H", 1).map(|r| ascii(&LARGE, &r));
         assert_eq!(h.as_ref().and_then(|a| a.first()).map(String::as_str), Some("#..#"));
         // Glyph spans stay aligned with characters, so focus coloring still works.
-        let r = rasterize_condensed("mummy", 2);
-        assert_eq!(r.map(|r| r.glyphs.len()), Some(5));
+        assert_eq!(LARGE.rasterize_condensed("mummy", 2).map(|r| r.glyphs.len()), Some(5));
     }
 
     #[test]
     fn rasterize_fit_picks_widest_level_that_fits() {
-        let full = rasterize("Metempsychosis.").map_or(0, |r| r.width());
+        let full = LARGE.rasterize("Metempsychosis.").map_or(0, |r| r.width());
         assert!(full > 90);
-        let fitted = rasterize_fit("Metempsychosis.", 90);
+        let fitted = LARGE.rasterize_fit("Metempsychosis.", 90);
         assert!(fitted.as_ref().is_some_and(|r| r.width() <= 90));
-        assert_eq!(rasterize_fit("the", 90), rasterize("the"));
-        assert!(rasterize_fit("Vondervotteimittiss.", 90).is_none());
+        assert_eq!(LARGE.rasterize_fit("the", 90), LARGE.rasterize("the"));
+        assert!(LARGE.rasterize_fit("Vondervotteimittiss.", 90).is_none());
+        // Medium fits it uncondensed.
+        assert_eq!(
+            MEDIUM.rasterize_fit("Metempsychosis.", 90),
+            MEDIUM.rasterize("Metempsychosis.")
+        );
     }
 
     #[test]
@@ -555,24 +748,41 @@ mod tests {
 
     #[test]
     fn split_to_fit_prefers_dashes_then_hyphenates() {
-        let fit = |s: &str| rasterize_fit(s, 90).is_some();
-        assert_eq!(split_to_fit("the".to_string(), 90), vec!["the"]);
-        assert_eq!(split_to_fit("Metempsychosis.".to_string(), 90), vec!["Metempsychosis."]);
-        assert_eq!(split_to_fit("日本語".to_string(), 4), vec!["日本語"]);
+        let fit = |s: &str| LARGE.rasterize_fit(s, 90).is_some();
+        let split = |w: &str, max| LARGE.split_to_fit(w.to_string(), max);
+        assert_eq!(split("the", 90), vec!["the"]);
+        assert_eq!(split("Metempsychosis.", 90), vec!["Metempsychosis."]);
+        assert_eq!(split("日本語", 4), vec!["日本語"]);
 
-        let parts = split_to_fit("ourselves—that—is—incomprehensible".to_string(), 90);
+        let parts = split("ourselves—that—is—incomprehensible", 90);
         assert_eq!(parts.concat(), "ourselves—that—is—incomprehensible");
         assert!(parts.len() >= 2 && parts.iter().all(|p| fit(p)), "{parts:?}");
         assert!(parts.first().is_some_and(|p| p.ends_with('—')));
 
-        let parts = split_to_fit("Vondervotteimittiss.".to_string(), 90);
+        let parts = split("Vondervotteimittiss.", 90);
         assert!(parts.len() == 2 && parts.iter().all(|p| fit(p)), "{parts:?}");
         assert!(parts.first().is_some_and(|p| p.ends_with('-')));
         assert_eq!(parts.concat().replacen('-', "", 1), "Vondervotteimittiss.");
 
+        // Medium is narrower, so the same word needs no split.
+        assert_eq!(
+            MEDIUM.split_to_fit("Vondervotteimittiss.".to_string(), 90),
+            vec!["Vondervotteimittiss."]
+        );
+
         // Degenerate width still terminates with one glyph (+ hyphen) per chunk.
-        let parts = split_to_fit("abc".to_string(), 1);
-        assert_eq!(parts, vec!["a-", "b-", "c"]);
+        assert_eq!(split("abc", 1), vec!["a-", "b-", "c"]);
+    }
+
+    #[test]
+    fn for_size_steps_down_on_short_screens() {
+        let pick = |s, rows| for_size(s, rows).map(|f| f.rows);
+        assert_eq!(pick(RsvpFont::Large, 10), Some(9));
+        assert_eq!(pick(RsvpFont::Large, 7), Some(7));
+        assert_eq!(pick(RsvpFont::Large, 6), None);
+        assert_eq!(pick(RsvpFont::Medium, 10), Some(7));
+        assert_eq!(pick(RsvpFont::Medium, 6), None);
+        assert_eq!(pick(RsvpFont::Small, 40), None);
     }
 
     #[test]
@@ -592,13 +802,13 @@ mod tests {
     #[test]
     #[ignore = "visual preview only"]
     fn preview() {
-        let all: String = GLYPHS.iter().map(|(c, _)| *c).collect();
-        for level in 0..=MAX_CONDENSE {
-            println!("==== condense level {level}");
+        for (name, font) in [("large", &LARGE), ("medium", &MEDIUM)] {
+            println!("==== {name}");
+            let all: String = font.glyphs.iter().map(|(c, _)| *c).collect();
             for chunk in all.chars().collect::<Vec<_>>().chunks(12) {
                 let s: String = chunk.iter().collect();
-                if let Some(r) = rasterize_condensed(&s, level) {
-                    for line in ascii(&r) {
+                if let Some(r) = font.rasterize(&s) {
+                    for line in ascii(font, &r) {
                         println!("{}", line.replace('.', " "));
                     }
                 }
@@ -606,4 +816,3 @@ mod tests {
         }
     }
 }
-

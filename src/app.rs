@@ -2351,19 +2351,45 @@ impl App {
     }
 
     fn enter_rsvp(&mut self) {
-        let Some(book) = &self.book else {
+        let anchor = self.current_anchor().unwrap_or((0, 0, 0));
+        if !self.build_rsvp_words(anchor) {
             return;
+        }
+        self.rsvp_playing = true;
+        self.rsvp_last_tick = Instant::now();
+        self.mode = ScreenMode::Rsvp;
+    }
+
+    /// Cycle the RSVP font size, re-splitting words for the new size without losing place.
+    fn cycle_rsvp_font(&mut self) {
+        self.config.rsvp_font = self.config.rsvp_font.next();
+        self.save_config();
+        if let Some(&(_, ch, para, off)) = self.rsvp_words.get(self.rsvp_idx) {
+            self.build_rsvp_words((ch, para, off));
+        }
+        self.set_toast(format!("RSVP font: {}", self.config.rsvp_font.label()));
+    }
+
+    /// Rebuild `rsvp_words` for the current book and font, and point `rsvp_idx` at the
+    /// first word at or after `anchor` (chapter, paragraph, char offset). Returns false if
+    /// there are no words.
+    fn build_rsvp_words(&mut self, anchor: (usize, usize, usize)) -> bool {
+        let Some(book) = &self.book else {
+            return false;
         };
-        let (start_ch, start_para, start_char) = self.current_anchor().unwrap_or((0, 0, 0));
+        let (start_ch, start_para, start_char) = anchor;
         self.rsvp_words.clear();
         let mut start_word_idx = 0usize;
         let mut found_start = false;
-        // Sub-pixel columns available to the big RSVP font (2 per terminal column).
-        let big_width = if self.last_size.0 == 0 {
-            usize::MAX
+        // Words too wide for the big font are split; sub-pixel columns are 2 per terminal
+        // column. Normal-size text never needs splitting.
+        let (cols, rows) = self.last_size;
+        let font = if cols == 0 {
+            None
         } else {
-            usize::from(self.last_size.0) * 2
+            bigfont::for_size(self.config.rsvp_font, rows)
         };
+        let big_width = usize::from(cols) * 2;
 
         for (ch_idx, chapter) in book.chapters.iter().enumerate() {
             for (p_idx, para) in chapter.paragraphs.iter().enumerate() {
@@ -2377,10 +2403,12 @@ impl App {
                     }
                     let clean: String =
                         word.chars().filter(|&c| !bigfont::is_invisible(c)).collect();
-                    if !clean.is_empty() {
-                        for chunk in bigfont::split_to_fit(clean, big_width) {
+                    if let Some(font) = font.filter(|_| !clean.is_empty()) {
+                        for chunk in font.split_to_fit(clean, big_width) {
                             self.rsvp_words.push((chunk, ch_idx, p_idx, offset));
                         }
+                    } else if !clean.is_empty() {
+                        self.rsvp_words.push((clean, ch_idx, p_idx, offset));
                     }
                     offset += word.chars().count() + 1;
                 }
@@ -2388,16 +2416,14 @@ impl App {
         }
 
         if self.rsvp_words.is_empty() {
-            return;
+            return false;
         }
         self.rsvp_idx = if found_start {
             start_word_idx.min(self.rsvp_words.len() - 1)
         } else {
             self.rsvp_words.len() - 1
         };
-        self.rsvp_playing = true;
-        self.rsvp_last_tick = Instant::now();
-        self.mode = ScreenMode::Rsvp;
+        true
     }
 
     fn exit_rsvp(&mut self) {
@@ -2419,15 +2445,7 @@ impl App {
     fn handle_rsvp_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('r' | 'q') => self.exit_rsvp(),
-            KeyCode::Char('s') => {
-                self.config.rsvp_big_font = !self.config.rsvp_big_font;
-                self.save_config();
-                self.set_toast(if self.config.rsvp_big_font {
-                    "RSVP font: Big"
-                } else {
-                    "RSVP font: Normal"
-                });
-            }
+            KeyCode::Char('s') => self.cycle_rsvp_font(),
             KeyCode::Char(' ') => {
                 self.rsvp_playing = !self.rsvp_playing;
                 self.rsvp_last_tick = Instant::now();

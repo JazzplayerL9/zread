@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::config::{Config, RsvpFont};
 use crate::theme::THEMES;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
@@ -210,7 +210,9 @@ fn handle_connection(
             cfg.zen_mode = query_param(&form, "zen_mode").as_deref() == Some("1");
             cfg.sort_by_recent = query_param(&form, "sort_by_recent").as_deref() == Some("1");
             cfg.hide_finished = query_param(&form, "hide_finished").as_deref() == Some("1");
-            cfg.rsvp_big_font = query_param(&form, "rsvp_big_font").as_deref() == Some("1");
+            if let Some(size) = query_param(&form, "rsvp_font") {
+                cfg.rsvp_font = RsvpFont::from(size);
+            }
             cfg.save_to(config_path);
             let _ = tx.send(UploadEvent::ConfigUpdated(Box::new(cfg)));
             send_response(&mut stream, "200 OK", "text/plain", b"Saved");
@@ -635,7 +637,16 @@ fn render_portal_html(library_dir: &Path, config_path: &Path) -> String {
     let ck_zen = if cfg.zen_mode { " checked" } else { "" };
     let ck_recent = if cfg.sort_by_recent { " checked" } else { "" };
     let ck_hide = if cfg.hide_finished { " checked" } else { "" };
-    let ck_big = if cfg.rsvp_big_font { " checked" } else { "" };
+    let mut rsvp_font_opts = String::new();
+    for f in RsvpFont::ALL {
+        let sel = if f == cfg.rsvp_font { " selected" } else { "" };
+        let _ = write!(
+            rsvp_font_opts,
+            "<option value=\"{}\"{sel}>{}</option>",
+            f.as_str(),
+            f.label()
+        );
+    }
     let wpm = cfg.wpm;
     let auto_s = cfg.auto_turn_secs;
 
@@ -659,12 +670,12 @@ input,select{{background:#141210;color:#d6c7a9;border:1px solid #3c342e;border-r
 <label>Theme<select name="theme">{theme_opts}</select></label>
 <label>Margins<select name="margin"><option value="0"{m0}>Narrow</option><option value="1"{m1}>Normal</option><option value="2"{m2}>Wide</option></select></label>
 <label>RSVP WPM<input type="number" name="wpm" min="80" max="800" value="{wpm}"></label>
+<label>RSVP Font<select name="rsvp_font">{rsvp_font_opts}</select></label>
 <label>Auto-Turn (s)<input type="number" name="auto_turn_secs" min="3" max="120" value="{auto_s}"></label>
 <label class="chk"><input type="checkbox" name="compact_paragraphs" value="1"{ck_compact}>Compact paragraphs</label>
 <label class="chk"><input type="checkbox" name="zen_mode" value="1"{ck_zen}>Zen mode</label>
 <label class="chk"><input type="checkbox" name="sort_by_recent" value="1"{ck_recent}>Sort by recent</label>
 <label class="chk"><input type="checkbox" name="hide_finished" value="1"{ck_hide}>Hide finished</label>
-<label class="chk"><input type="checkbox" name="rsvp_big_font" value="1"{ck_big}>Big RSVP font</label>
 <button type="submit" style="grid-column:span 2">Save Settings</button>
 </form>
 <script>

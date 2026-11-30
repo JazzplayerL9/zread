@@ -14,9 +14,64 @@ pub struct Config {
     pub hide_finished: bool,
     pub auto_turn_secs: u16,
     pub wpm: u16,
-    pub rsvp_big_font: bool,
+    pub rsvp_font: RsvpFont,
     pub resume_last_book: bool,
     pub esc_quit_hold_ms: u64,
+}
+
+/// RSVP word size. Stored in the config as `"small"`, `"medium"` or `"large"`; unknown
+/// values fall back to the default instead of invalidating the whole config file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub enum RsvpFont {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl RsvpFont {
+    pub const ALL: [RsvpFont; 3] = [RsvpFont::Small, RsvpFont::Medium, RsvpFont::Large];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RsvpFont::Small => "small",
+            RsvpFont::Medium => "medium",
+            RsvpFont::Large => "large",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RsvpFont::Small => "Small",
+            RsvpFont::Medium => "Medium",
+            RsvpFont::Large => "Large",
+        }
+    }
+
+    /// Next size in the Small → Medium → Large → Small cycle.
+    pub fn next(self) -> Self {
+        match self {
+            RsvpFont::Small => RsvpFont::Medium,
+            RsvpFont::Medium => RsvpFont::Large,
+            RsvpFont::Large => RsvpFont::Small,
+        }
+    }
+}
+
+impl From<String> for RsvpFont {
+    fn from(s: String) -> Self {
+        RsvpFont::ALL
+            .into_iter()
+            .find(|f| s.eq_ignore_ascii_case(f.as_str()))
+            .unwrap_or_default()
+    }
+}
+
+impl From<RsvpFont> for String {
+    fn from(f: RsvpFont) -> Self {
+        f.as_str().to_string()
+    }
 }
 
 impl Default for Config {
@@ -32,7 +87,7 @@ impl Default for Config {
             hide_finished: false,
             auto_turn_secs: 15,
             wpm: 260,
-            rsvp_big_font: true,
+            rsvp_font: RsvpFont::default(),
             resume_last_book: true,
             esc_quit_hold_ms: 3000,
         }
@@ -149,5 +204,21 @@ mod tests {
         assert_eq!(loaded.theme, "Amber");
         assert_eq!(loaded.wpm, 320);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rsvp_font_round_trips_and_tolerates_bad_values() {
+        assert_eq!(Config::default().rsvp_font, RsvpFont::Medium);
+        for f in RsvpFont::ALL {
+            let json = serde_json::to_string(&f).unwrap_or_default();
+            assert_eq!(json, format!("\"{}\"", f.as_str()));
+            assert_eq!(serde_json::from_str::<RsvpFont>(&json).ok(), Some(f));
+            assert_eq!(f.next().next().next(), f);
+        }
+        let cfg: Option<Config> =
+            serde_json::from_str(r#"{"wpm": 300, "rsvp_font": "huge", "rsvp_big_font": true}"#).ok();
+        assert_eq!(cfg.as_ref().map(|c| (c.wpm, c.rsvp_font)), Some((300, RsvpFont::Medium)));
+        let cfg: Option<Config> = serde_json::from_str(r#"{"rsvp_font": "LARGE"}"#).ok();
+        assert_eq!(cfg.map(|c| c.rsvp_font), Some(RsvpFont::Large));
     }
 }
