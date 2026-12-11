@@ -60,14 +60,13 @@ pub fn lookup_local_tsv(path: &Path, clean_word: &str) -> Option<DictEntry> {
     let raw = std::fs::read_to_string(path).ok()?;
     let mut defs = Vec::new();
     for line in raw.lines() {
-        if let Some((w, def)) = line.split_once('\t') {
-            if w.trim().eq_ignore_ascii_case(clean_word) {
+        if let Some((w, def)) = line.split_once('\t')
+            && w.trim().eq_ignore_ascii_case(clean_word) {
                 let d = def.trim();
                 if !d.is_empty() {
                     defs.push(d.to_string());
                 }
             }
-        }
     }
     if defs.is_empty() {
         None

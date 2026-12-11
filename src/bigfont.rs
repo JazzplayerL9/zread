@@ -315,11 +315,10 @@ fn to_columns(rows: &[&str], accent: Option<Accent>) -> Vec<u16> {
     let mut cols = vec![0u16; width];
     for (r, row) in rows.iter().enumerate().take(16) {
         for (x, b) in row.bytes().enumerate() {
-            if b == b'#' {
-                if let Some(c) = cols.get_mut(x) {
+            if b == b'#'
+                && let Some(c) = cols.get_mut(x) {
                     *c |= 1 << r;
                 }
-            }
         }
     }
     if let Some(accent) = accent {

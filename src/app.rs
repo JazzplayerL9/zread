@@ -169,8 +169,8 @@ impl App {
 
         if let Some(path) = initial_file {
             app.open_book(&path);
-        } else if app.config.resume_last_book {
-            if let Some(last) = app.state.last_book.clone() {
+        } else if app.config.resume_last_book
+            && let Some(last) = app.state.last_book.clone() {
                 let raw_p = PathBuf::from(last);
                 if raw_p.exists() {
                     let p = std::fs::canonicalize(&raw_p).unwrap_or(raw_p);
@@ -180,7 +180,6 @@ impl App {
                     app.open_book(&p);
                 }
             }
-        }
 
         app
     }
@@ -285,11 +284,10 @@ impl App {
 
     pub fn active_status_msg(&self) -> Option<&str> {
         let msg = self.status_msg.as_deref()?;
-        if let Some(at) = self.status_msg_at {
-            if at.elapsed() > Duration::from_millis(TOAST_DURATION_MS) {
+        if let Some(at) = self.status_msg_at
+            && at.elapsed() > Duration::from_millis(TOAST_DURATION_MS) {
                 return None;
             }
-        }
         Some(msg)
     }
 
@@ -870,8 +868,8 @@ impl App {
     fn open_notes_viewer(&mut self) {
         self.notes_lines.clear();
         self.notes_selected = 0;
-        if let Some(path) = self.note_file_path() {
-            if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Some(path) = self.note_file_path()
+            && let Ok(raw) = std::fs::read_to_string(&path) {
                 for line in raw.lines() {
                     let trimmed = line.trim();
                     if let Some(item) = trimmed.strip_prefix("- ") {
@@ -879,7 +877,6 @@ impl App {
                     }
                 }
             }
-        }
         self.mode = ScreenMode::NotesView;
     }
 
@@ -979,22 +976,20 @@ impl App {
             }
         }
 
-        if let Some(at) = self.status_msg_at {
-            if at.elapsed() > Duration::from_millis(TOAST_DURATION_MS) {
+        if let Some(at) = self.status_msg_at
+            && at.elapsed() > Duration::from_millis(TOAST_DURATION_MS) {
                 self.status_msg = None;
                 self.status_msg_at = None;
                 redraw = true;
             }
-        }
 
-        if let Some(last) = self.esc_last_seen {
-            if last.elapsed() > Duration::from_millis(ESC_SHORT_TIMEOUT_MS) {
+        if let Some(last) = self.esc_last_seen
+            && last.elapsed() > Duration::from_millis(ESC_SHORT_TIMEOUT_MS) {
                 self.esc_hold_start = None;
                 self.esc_last_seen = None;
                 self.handle_esc_short();
                 redraw = true;
             }
-        }
 
         let mut upload_events = Vec::new();
         if let Some(srv) = &self.upload_server {
@@ -1040,18 +1035,17 @@ impl App {
             redraw = true;
         }
 
-        if let Some(rx) = &self.dict_rx {
-            if let Ok(res) = rx.try_recv() {
+        if let Some(rx) = &self.dict_rx
+            && let Ok(res) = rx.try_recv() {
                 self.dict_busy = false;
                 self.dict_rx = None;
                 self.dict_cancel = None;
                 self.dict_result = Some(res);
                 redraw = true;
             }
-        }
 
-        if let Some(rx) = &self.cat_search_rx {
-            if let Ok(res) = rx.try_recv() {
+        if let Some(rx) = &self.cat_search_rx
+            && let Ok(res) = rx.try_recv() {
                 self.cat_busy = false;
                 self.cat_search_rx = None;
                 self.cat_cancel = None;
@@ -1073,10 +1067,9 @@ impl App {
                 }
                 redraw = true;
             }
-        }
 
-        if let Some(rx) = &self.cat_dl_rx {
-            if let Ok(res) = rx.try_recv() {
+        if let Some(rx) = &self.cat_dl_rx
+            && let Ok(res) = rx.try_recv() {
                 self.cat_busy = false;
                 self.cat_dl_rx = None;
                 self.cat_cancel = None;
@@ -1091,7 +1084,6 @@ impl App {
                 }
                 redraw = true;
             }
-        }
 
         if self.mode == ScreenMode::Rsvp
             && self.rsvp_playing
@@ -1141,13 +1133,12 @@ impl App {
                 self.esc_last_seen = Some(now);
             } else {
                 self.esc_last_seen = Some(now);
-                if let Some(start) = self.esc_hold_start {
-                    if start.elapsed()
+                if let Some(start) = self.esc_hold_start
+                    && start.elapsed()
                         >= Duration::from_millis(self.config.esc_quit_hold_ms.max(500))
                     {
                         self.quit_cleanly();
                     }
-                }
             }
             return;
         }
@@ -1380,8 +1371,8 @@ impl App {
                 }
             }
             KeyCode::Char('F') => {
-                if let Some(entry) = self.library.get(self.lib_selected).cloned() {
-                    if !entry.is_dir {
+                if let Some(entry) = self.library.get(self.lib_selected).cloned()
+                    && !entry.is_dir {
                         let done = self.state.toggle_finished(&entry.path);
                         self.save_state();
                         self.refresh_library();
@@ -1391,7 +1382,6 @@ impl App {
                             "Marked unread"
                         });
                     }
-                }
             }
             KeyCode::Char('h') => {
                 self.config.hide_finished = !self.config.hide_finished;

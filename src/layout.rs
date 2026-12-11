@@ -479,18 +479,16 @@ fn split_after_breakable(word: &str) -> Vec<&str> {
     let mut start = 0;
     for (idx, ch) in word.char_indices() {
         let next = idx + ch.len_utf8();
-        if is_breakable_punct(ch) && next < word.len() {
-            if let Some(seg) = word.get(start..next) {
+        if is_breakable_punct(ch) && next < word.len()
+            && let Some(seg) = word.get(start..next) {
                 parts.push(seg);
                 start = next;
             }
-        }
     }
-    if let Some(rest) = word.get(start..) {
-        if !rest.is_empty() {
+    if let Some(rest) = word.get(start..)
+        && !rest.is_empty() {
             parts.push(rest);
         }
-    }
     if parts.is_empty() {
         parts.push(word);
     }

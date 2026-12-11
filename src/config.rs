@@ -106,11 +106,10 @@ impl Config {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        if let Ok(raw) = std::fs::read_to_string(path) {
-            if let Ok(cfg) = serde_json::from_str::<Config>(&raw) {
+        if let Ok(raw) = std::fs::read_to_string(path)
+            && let Ok(cfg) = serde_json::from_str::<Config>(&raw) {
                 return cfg;
             }
-        }
         let cfg = Config::default();
         cfg.save_to(path);
         cfg

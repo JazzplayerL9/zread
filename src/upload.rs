@@ -190,11 +190,10 @@ fn handle_connection(
             let body = read_body_bytes(&mut stream, &head, 16_384);
             let form = String::from_utf8_lossy(&body);
             let mut cfg = Config::load_from(config_path);
-            if let Some(theme) = query_param(&form, "theme") {
-                if THEMES.iter().any(|t| t.name == theme) {
+            if let Some(theme) = query_param(&form, "theme")
+                && THEMES.iter().any(|t| t.name == theme) {
                     cfg.theme = theme;
                 }
-            }
             if let Some(m) = query_param(&form, "margin").and_then(|v| v.parse::<u16>().ok()) {
                 cfg.margin = m.min(2);
             }
@@ -455,11 +454,10 @@ fn send_response(stream: &mut TcpStream, status: &str, content_type: &str, body:
 
 fn query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == key {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key {
                 return Some(percent_decode(v));
             }
-        }
     }
     None
 }
@@ -474,17 +472,14 @@ fn percent_decode(s: &str) -> String {
             i += 1;
             continue;
         }
-        if b == b'%' {
-            if let Some(hex_bytes) = bytes.get(i + 1..i + 3) {
-                if let Ok(hex) = std::str::from_utf8(hex_bytes) {
-                    if let Ok(val) = u8::from_str_radix(hex, 16) {
+        if b == b'%'
+            && let Some(hex_bytes) = bytes.get(i + 1..i + 3)
+                && let Ok(hex) = std::str::from_utf8(hex_bytes)
+                    && let Ok(val) = u8::from_str_radix(hex, 16) {
                         out.push(val);
                         i += 3;
                         continue;
                     }
-                }
-            }
-        }
         out.push(b);
         i += 1;
     }
@@ -562,15 +557,14 @@ fn render_portal_html(library_dir: &Path, config_path: &Path) -> String {
                 .extension()
                 .and_then(|e| e.to_str())
                 .map_or_default(str::to_ascii_lowercase);
-            if is_supported_book_ext(&ext) {
-                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+            if is_supported_book_ext(&ext)
+                && let Some(name) = p.file_name().and_then(|n| n.to_str()) {
                     if name.starts_with('.') {
                         continue;
                     }
                     let size = entry.metadata().map_or(0, |m| m.len());
                     files.push((name.to_string(), size));
                 }
-            }
         }
     }
     files.sort_by_key(|a| a.0.to_lowercase());

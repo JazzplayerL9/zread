@@ -225,11 +225,10 @@ impl AppState {
 
     pub fn remove_bookmark(&mut self, book_path: &Path, idx: usize) {
         let key = book_path.to_string_lossy().to_string();
-        if let Some(list) = self.bookmarks.get_mut(&key) {
-            if idx < list.len() {
+        if let Some(list) = self.bookmarks.get_mut(&key)
+            && idx < list.len() {
                 list.remove(idx);
             }
-        }
     }
 }
 

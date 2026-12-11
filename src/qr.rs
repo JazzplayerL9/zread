@@ -376,11 +376,11 @@ fn gf_mul(mut a: u8, mut b: u8) -> u8 {
 
 fn reed_solomon_ec(data: &[u8], ec_len: usize) -> Vec<u8> {
     // Build generator polynomial prod_{i=0..ec_len}(x - alpha^i)
-    let mut gen = vec![1u8];
+    let mut poly = vec![1u8];
     let mut root = 1u8;
     for _ in 0..ec_len {
-        let mut next = vec![0u8; gen.len() + 1];
-        for (i, &g) in gen.iter().enumerate() {
+        let mut next = vec![0u8; poly.len() + 1];
+        for (i, &g) in poly.iter().enumerate() {
             if let Some(slot) = next.get_mut(i) {
                 *slot ^= g;
             }
@@ -388,7 +388,7 @@ fn reed_solomon_ec(data: &[u8], ec_len: usize) -> Vec<u8> {
                 *slot ^= gf_mul(g, root);
             }
         }
-        gen = next;
+        poly = next;
         root = gf_mul(root, 2);
     }
 
@@ -400,7 +400,7 @@ fn reed_solomon_ec(data: &[u8], ec_len: usize) -> Vec<u8> {
             *last = 0;
         }
         for i in 0..ec_len {
-            if let (Some(r), Some(&g)) = (rem.get_mut(i), gen.get(i + 1)) {
+            if let (Some(r), Some(&g)) = (rem.get_mut(i), poly.get(i + 1)) {
                 *r ^= gf_mul(g, factor);
             }
         }

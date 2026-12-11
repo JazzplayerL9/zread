@@ -82,15 +82,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 }
 
 fn status_bar_text(app: &App, default_text: String) -> String {
-    if let Some(rem) = app.esc_hold_remaining_secs() {
-        if rem > 0
+    if let Some(rem) = app.esc_hold_remaining_secs()
+        && rem > 0
             && app
                 .esc_hold_start
                 .is_some_and(|s| s.elapsed().as_millis() > 350)
         {
             return format!(" Hold ESC to quit ({rem}s)...");
         }
-    }
     if let Some(toast) = app.active_status_msg() {
         return format!(" {toast}");
     }
@@ -315,11 +314,10 @@ fn draw_reader(frame: &mut Frame, app: &App, area: Rect) {
             width: area.width.saturating_sub(margin.saturating_mul(2)),
             height: area.height,
         };
-        if let Some(pag) = &app.paginated {
-            if let Some(page) = pag.pages.get(app.current_page) {
+        if let Some(pag) = &app.paginated
+            && let Some(page) = pag.pages.get(app.current_page) {
                 render_page_lines(frame, &page.lines, theme, text_area);
             }
-        }
         let transient = status_bar_text(app, String::new());
         if !transient.is_empty() {
             let [_, bar] = Layout::default()
@@ -351,8 +349,8 @@ fn draw_reader(frame: &mut Frame, app: &App, area: Rect) {
         height: body_area.height,
     };
 
-    if let (Some(book), Some(pag)) = (&app.book, &app.paginated) {
-        if let Some(page) = pag.pages.get(app.current_page) {
+    if let (Some(book), Some(pag)) = (&app.book, &app.paginated)
+        && let Some(page) = pag.pages.get(app.current_page) {
             let total_pages = pag.pages.len().max(1);
             let pct = app.current_pct();
             let bm_mark = if app.is_current_page_bookmarked() {
@@ -442,7 +440,6 @@ fn draw_reader(frame: &mut Frame, app: &App, area: Rect) {
                 .style(Style::default().bg(theme.status_bg).fg(theme.status_fg));
             frame.render_widget(footer, footer_area);
         }
-    }
 }
 
 fn draw_quick_menu(frame: &mut Frame, app: &App, area: Rect) {
@@ -1055,8 +1052,8 @@ fn draw_upload(frame: &mut Frame, app: &App, area: Rect) {
     // >= (size+2)/2 rows -> full quiet zone (12 rows for V1),
     // == size.div_ceil(2) rows -> compact 11-row QR (all 21 modules intact),
     // < size.div_ceil(2) rows -> fall back cleanly to URL + Upload Log.
-    if app.upload_show_qr && qr_fits {
-        if let Some(qr) = &app.upload_qr {
+    if app.upload_show_qr && qr_fits
+        && let Some(qr) = &app.upload_qr {
             let full_rows = (qr.size + 2).div_ceil(2);
             let h = usize::from(area.height);
             let quiet_y = usize::from(h >= full_rows);
@@ -1113,7 +1110,6 @@ fn draw_upload(frame: &mut Frame, app: &App, area: Rect) {
             }
             return;
         }
-    }
 
     let [header_area, body_area, footer_area] = Layout::default()
         .direction(Direction::Vertical)
@@ -1593,18 +1589,17 @@ mod tests {
         for (w, h) in [(12u16, 6u16), (40, 10), (40, 14), (100, 30)] {
             app.ensure_layout(w, h);
             let backend = TestBackend::new(w, h);
-            if let Ok(mut term) = Terminal::new(backend) {
-                for &mode in &modes {
-                    app.mode = mode;
-                    app.help_scroll = 999;
-                    assert!(term.draw(|f| draw(f, &mut app)).is_ok());
-                }
-                app.config.zen_mode = true;
-                app.mode = ScreenMode::Reader;
-                app.set_toast("Bookmarked!");
+            let Ok(mut term) = Terminal::new(backend);
+            for &mode in &modes {
+                app.mode = mode;
+                app.help_scroll = 999;
                 assert!(term.draw(|f| draw(f, &mut app)).is_ok());
-                app.config.zen_mode = false;
             }
+            app.config.zen_mode = true;
+            app.mode = ScreenMode::Reader;
+            app.set_toast("Bookmarked!");
+            assert!(term.draw(|f| draw(f, &mut app)).is_ok());
+            app.config.zen_mode = false;
         }
     }
 }

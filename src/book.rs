@@ -152,8 +152,8 @@ pub fn peek_book_metadata(path: &Path) -> (String, String) {
         "html" | "htm" => {
             if let Ok(raw) = std::fs::read_to_string(path) {
                 let pre = preprocess_html_entities_for_xml(raw.trim_start_matches('\u{feff}'));
-                if let Ok(doc) = roxmltree::Document::parse(&pre) {
-                    if let Some(t) = doc
+                if let Ok(doc) = roxmltree::Document::parse(&pre)
+                    && let Some(t) = doc
                         .descendants()
                         .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("title"))
                         .map(|n| normalize_line(&collect_inline_text(n)))
@@ -161,7 +161,6 @@ pub fn peek_book_metadata(path: &Path) -> (String, String) {
                     {
                         return (t, String::new());
                     }
-                }
             }
             (fallback, String::new())
         }
@@ -849,10 +848,12 @@ fn read_zip_string(archive: &mut ZipArchive<File>, name: &str) -> Result<String,
         let target_norm = name.trim_start_matches("./").replace('\\', "/");
         let mut found = None;
         for i in 0..archive.len() {
-            if let Ok(entry) = archive.by_index(i) {
-                let ename = entry.name().trim_start_matches("./").replace('\\', "/");
+            if let Ok(entry) = archive.by_index(i)
+                && let Ok(entry_name) = entry.name()
+            {
+                let ename = entry_name.trim_start_matches("./").replace('\\', "/");
                 if ename.eq_ignore_ascii_case(&target_norm) {
-                    found = Some(entry.name().to_string());
+                    found = Some(entry_name.into_owned());
                     break;
                 }
             }
@@ -940,17 +941,14 @@ fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while let Some(&b) = bytes.get(i) {
-        if b == b'%' {
-            if let Some(hex_bytes) = bytes.get(i + 1..i + 3) {
-                if let Ok(hex) = std::str::from_utf8(hex_bytes) {
-                    if let Ok(val) = u8::from_str_radix(hex, 16) {
+        if b == b'%'
+            && let Some(hex_bytes) = bytes.get(i + 1..i + 3)
+                && let Ok(hex) = std::str::from_utf8(hex_bytes)
+                    && let Ok(val) = u8::from_str_radix(hex, 16) {
                         out.push(val);
                         i += 3;
                         continue;
                     }
-                }
-            }
-        }
         out.push(b);
         i += 1;
     }
@@ -1113,30 +1111,26 @@ impl<'a> ExtractState<'a> {
     }
 
     fn maybe_start_anchor(&mut self, node: roxmltree::Node) {
-        if let Some(id) = node.attribute("id") {
-            if let Some(&label) = self.anchor_map.get(id) {
-                if let Some(last) = self.sections.last_mut() {
-                    if last.2.is_empty() && last.0.is_none() {
+        if let Some(id) = node.attribute("id")
+            && let Some(&label) = self.anchor_map.get(id) {
+                if let Some(last) = self.sections.last_mut()
+                    && last.2.is_empty() && last.0.is_none() {
                         last.0 = Some(label.to_string());
                         return;
                     }
-                }
                 self.sections
                     .push((Some(label.to_string()), None, Vec::new()));
             }
-        }
     }
 
     fn maybe_start_descendant_anchor(&mut self, node: roxmltree::Node) {
         for desc in node.descendants().skip(1) {
-            if desc.is_element() {
-                if let Some(id) = desc.attribute("id") {
-                    if self.anchor_map.contains_key(id) {
+            if desc.is_element()
+                && let Some(id) = desc.attribute("id")
+                    && self.anchor_map.contains_key(id) {
                         self.maybe_start_anchor(desc);
                         return;
                     }
-                }
-            }
         }
     }
 
@@ -1278,13 +1272,11 @@ fn preprocess_html_entities_for_xml(xml: &str) -> String {
             if semi <= 12
                 && !matches!(entity, "amp" | "lt" | "gt" | "quot" | "apos")
                 && !entity.starts_with('#')
-            {
-                if let Some(decoded) = decode_html_named_entity(entity) {
+                && let Some(decoded) = decode_html_named_entity(entity) {
                     out.push_str(decoded);
                     rest = after.get(semi + 1..).unwrap_or("");
                     continue;
                 }
-            }
         }
         out.push('&');
         rest = after;
@@ -1495,13 +1487,11 @@ fn collect_styled_recursive(
                         .find(|a| a.name().ends_with("href"))
                         .map(|a| a.value())
                 });
-                if let Some(h) = href {
-                    if let (_, Some(frag)) = split_href_fragment(h) {
-                        if !frag.is_empty() && !fn_refs.contains(&frag) {
+                if let Some(h) = href
+                    && let (_, Some(frag)) = split_href_fragment(h)
+                        && !frag.is_empty() && !fn_refs.contains(&frag) {
                             fn_refs.push(frag);
                         }
-                    }
-                }
             }
         }
         let child_style = match tag.as_str() {
@@ -1576,12 +1566,11 @@ fn merge_adjacent_spans(spans: Vec<StyledSpan>) -> Vec<StyledSpan> {
         if s.text.is_empty() {
             continue;
         }
-        if let Some(last) = merged.last_mut() {
-            if last.style == s.style {
+        if let Some(last) = merged.last_mut()
+            && last.style == s.style {
                 last.text.push_str(&s.text);
                 continue;
             }
-        }
         merged.push(s);
     }
     merged
@@ -1646,13 +1635,12 @@ fn strip_html_tags(input: &str) -> String {
             i += 1;
             continue;
         }
-        if !skip_block {
-            if let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) {
+        if !skip_block
+            && let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) {
                 out.push(ch);
                 i += ch.len_utf8();
                 continue;
             }
-        }
         i += 1;
     }
 
@@ -1667,13 +1655,12 @@ fn decode_entities(s: &str) -> String {
         let after = rest.get(amp + 1..).unwrap_or("");
         if let Some(semi) = after.find(';') {
             let entity = after.get(..semi).unwrap_or("");
-            if semi <= 12 {
-                if let Some(decoded) = decode_single_entity(entity) {
+            if semi <= 12
+                && let Some(decoded) = decode_single_entity(entity) {
                     out.push_str(&decoded);
                     rest = after.get(semi + 1..).unwrap_or("");
                     continue;
                 }
-            }
         }
         out.push('&');
         rest = after;

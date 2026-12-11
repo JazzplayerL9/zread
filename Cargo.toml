@@ -1,19 +1,21 @@
 [package]
 name = "zread"
 version = "0.4.5"
-edition = "2021"
+edition = "2024"
 description = "Lightweight TUI e-reader for Cardputer Zero"
 license = "MIT"
 repository = "https://github.com/JazzplayerL9/zread"
 
 [dependencies]
-crossterm = "0.28"
-ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
-roxmltree = "0.20"
+crossterm = "0.29"
+ratatui = { version = "0.30", default-features = false, features = [
+    "crossterm",
+] }
+roxmltree = "0.21"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 unicode-width = "0.2"
-zip = { version = "2.2", default-features = false, features = ["deflate"] }
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
 
 [profile.release]
 opt-level = "z"
