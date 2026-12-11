@@ -1302,7 +1302,8 @@ fn draw_help(frame: &mut Frame, app: &mut App, area: Rect) {
         )),
         Line::from(" Space         : Pause / Resume RSVP"),
         Line::from(" f/x or +/-    : RSVP WPM (+/- 20)"),
-        Line::from(" z / c         : RSVP skip -/+10 words"),
+        Line::from(" z / c         : RSVP ±sentence (±1 paused)"),
+        Line::from(" [ / ]         : RSVP ±paragraph"),
         Line::from(" s             : RSVP size (S/M/L)"),
         Line::from(" z / Esc       : Back out of overlay"),
         Line::from(" Hold Esc / Q  : Save & Quit"),
@@ -1327,6 +1328,7 @@ fn draw_help(frame: &mut Frame, app: &mut App, area: Rect) {
 }
 
 /// Optimal Recognition Point: index of the character the eye should fixate on.
+/// Optimal Recognition Point for an alphanumeric word of length `len`.
 fn rsvp_orp(len: usize) -> usize {
     match len {
         0..=1 => 0,
@@ -1337,17 +1339,381 @@ fn rsvp_orp(len: usize) -> usize {
     }
 }
 
+/// Char index of the ORP character within `word`, ignoring leading/trailing punctuation.
+fn rsvp_orp_index(word: &str) -> usize {
+    let mut first_alnum: Option<usize> = None;
+    let mut last_alnum = 0usize;
+    let mut len = 0usize;
+    for (idx, ch) in word.chars().enumerate() {
+        len = idx + 1;
+        if ch.is_alphanumeric() {
+            if first_alnum.is_none() {
+                first_alnum = Some(idx);
+            }
+            last_alnum = idx;
+        }
+    }
+    if let Some(start) = first_alnum {
+        start + rsvp_orp(last_alnum - start + 1)
+    } else {
+        rsvp_orp(len)
+    }
+}
+
+fn rsvp_pivot_col(width: u16) -> usize {
+    let w = usize::from(width);
+    (w * 2 / 5).min(w.saturating_sub(1))
+}
+
+fn draw_rsvp_rail(
+    frame: &mut Frame,
+    area: Rect,
+    pivot_col: usize,
+    progress_cols: Option<usize>,
+    marker: char,
+    theme: &Theme,
+) {
+    let width = usize::from(area.width);
+    if width == 0 || area.height == 0 {
+        return;
+    }
+    let pivot = pivot_col.min(width - 1);
+    let fill = progress_cols.unwrap_or(0).min(width);
+    let filled_style = Style::default().fg(theme.muted);
+    let empty_style = Style::default().fg(theme.muted).add_modifier(Modifier::DIM);
+    let marker_style = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
+
+    let mut spans = Vec::with_capacity(5);
+    let left_fill = fill.min(pivot);
+    let left_empty = pivot - left_fill;
+    if left_fill > 0 {
+        spans.push(Span::styled("━".repeat(left_fill), filled_style));
+    }
+    if left_empty > 0 {
+        spans.push(Span::styled("─".repeat(left_empty), empty_style));
+    }
+    spans.push(Span::styled(marker.to_string(), marker_style));
+
+    let after = pivot + 1;
+    let right_fill = fill.saturating_sub(after);
+    let right_empty = width.saturating_sub(after + right_fill);
+    if right_fill > 0 {
+        spans.push(Span::styled("━".repeat(right_fill), filled_style));
+    }
+    if right_empty > 0 {
+        spans.push(Span::styled("─".repeat(right_empty), empty_style));
+    }
+
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn draw_rsvp_header(frame: &mut Frame, app: &App, pct: usize, area: Rect) {
+    let width = usize::from(area.width);
+    if width < 10 || area.height == 0 {
+        return;
+    }
+    let theme = app.theme();
+    let total = app.rsvp_words.len();
+    let remaining = total.saturating_sub(app.rsvp_idx + 1);
+    let wpm = usize::from(app.config.wpm.max(60));
+    let rem_mins = remaining.div_ceil(wpm);
+    let eta = if remaining == 0 {
+        "0m".to_string()
+    } else if rem_mins >= 60 {
+        format!("{}h{:02}m", rem_mins / 60, rem_mins % 60)
+    } else {
+        format!("{rem_mins}m")
+    };
+    let right = format!("{pct}% · {eta}");
+    let right_w = UnicodeWidthStr::width(right.as_str());
+
+    let ch_idx = app
+        .rsvp_words
+        .get(app.rsvp_idx)
+        .map_or(0, |&(_, ch, _, _)| ch);
+    let left_raw = if let Some(book) = &app.book {
+        let ch_count = book.chapters.len().max(1);
+        let ch_title = book.chapters.get(ch_idx).map_or("", |c| c.title.trim());
+        if ch_title.is_empty() {
+            format!("Ch {}/{ch_count}", ch_idx + 1)
+        } else {
+            format!("Ch {}/{ch_count} · {ch_title}", ch_idx + 1)
+        }
+    } else {
+        String::new()
+    };
+
+    let max_left = width.saturating_sub(right_w + 3);
+    let left = truncate_with_ellipsis(&left_raw, max_left);
+    let left_w = UnicodeWidthStr::width(left.as_str());
+    let gap = width.saturating_sub(left_w + right_w + 2);
+    let header = format!(" {left}{}{right} ", " ".repeat(gap));
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            header,
+            Style::default().fg(theme.muted),
+        ))),
+        area,
+    );
+}
+
+fn fit_left_tail(s: &str, max_width: usize) -> String {
+    if UnicodeWidthStr::width(s) <= max_width {
+        return s.to_string();
+    }
+    if max_width == 0 {
+        return String::new();
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let limit = max_width - 1;
+    let mut rev_chars = Vec::new();
+    let mut w = 0usize;
+    for ch in s.chars().rev() {
+        let cw = ch.width().unwrap_or(0);
+        if w + cw > limit {
+            break;
+        }
+        rev_chars.push(ch);
+        w += cw;
+    }
+    let mut out = String::from("…");
+    for ch in rev_chars.into_iter().rev() {
+        out.push(ch);
+    }
+    out
+}
+
+fn fit_right_head(s: &str, max_width: usize) -> String {
+    if UnicodeWidthStr::width(s) <= max_width {
+        return s.to_string();
+    }
+    if max_width == 0 {
+        return String::new();
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let limit = max_width - 1;
+    let mut out = String::new();
+    let mut w = 0usize;
+    for ch in s.chars() {
+        let cw = ch.width().unwrap_or(0);
+        if w + cw > limit {
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    out.push('…');
+    out
+}
+
+struct RsvpContextToken {
+    text: String,
+    para: usize,
+    offset: usize,
+    is_current: bool,
+}
+
+fn rsvp_context_window(app: &App) -> Option<(String, String, String)> {
+    let &(_, cur_ch, _, _) = app.rsvp_words.get(app.rsvp_idx)?;
+    let mut win_start = app.rsvp_idx;
+    let left_limit = app.rsvp_idx.saturating_sub(36);
+    while win_start > left_limit
+        && app
+            .rsvp_words
+            .get(win_start - 1)
+            .is_some_and(|&(_, ch, _, _)| ch == cur_ch)
+    {
+        win_start -= 1;
+    }
+    if let Some(&(_, _, start_para, start_off)) = app.rsvp_words.get(win_start) {
+        while win_start > 0
+            && app.rsvp_words.get(win_start - 1).is_some_and(|&(_, ch, p, o)| {
+                ch == cur_ch && p == start_para && o == start_off
+            })
+        {
+            win_start -= 1;
+        }
+    }
+
+    let mut win_end = app.rsvp_idx;
+    let right_limit = app
+        .rsvp_words
+        .len()
+        .saturating_sub(1)
+        .min(app.rsvp_idx + 36);
+    while win_end < right_limit
+        && app
+            .rsvp_words
+            .get(win_end + 1)
+            .is_some_and(|&(_, ch, _, _)| ch == cur_ch)
+    {
+        win_end += 1;
+    }
+    if let Some(&(_, _, end_para, end_off)) = app.rsvp_words.get(win_end) {
+        while app
+            .rsvp_words
+            .get(win_end + 1)
+            .is_some_and(|&(_, ch, p, o)| ch == cur_ch && p == end_para && o == end_off)
+        {
+            win_end += 1;
+        }
+    }
+
+    let mut tokens: Vec<RsvpContextToken> = Vec::new();
+    for idx in win_start..=win_end {
+        let Some((word, _, para, offset)) = app.rsvp_words.get(idx) else {
+            continue;
+        };
+        let is_cur = idx == app.rsvp_idx;
+        if let Some(last) = tokens.last_mut()
+            && last.para == *para
+            && last.offset == *offset
+        {
+            if !last.text.ends_with(['—', '–'])
+                && let Some(stripped) = last.text.strip_suffix('-')
+            {
+                last.text = stripped.to_string();
+            }
+            last.text.push_str(word);
+            last.is_current |= is_cur;
+        } else {
+            tokens.push(RsvpContextToken {
+                text: word.clone(),
+                para: *para,
+                offset: *offset,
+                is_current: is_cur,
+            });
+        }
+    }
+
+    let cur_pos = tokens.iter().position(|t| t.is_current)?;
+    let cur_tok = tokens.get(cur_pos)?;
+    let left_start = cur_pos.saturating_sub(12);
+    let right_end = (cur_pos + 13).min(tokens.len());
+
+    let mut before = String::new();
+    for i in left_start..cur_pos {
+        let Some(tok) = tokens.get(i) else { continue };
+        if let Some(prev) = tokens.get(i.saturating_sub(1))
+            && i > left_start
+            && prev.para != tok.para
+        {
+            before.push_str(" ¶ ");
+        } else if !before.is_empty() {
+            before.push(' ');
+        }
+        before.push_str(&tok.text);
+    }
+    if let Some(prev) = cur_pos.checked_sub(1).and_then(|p| tokens.get(p))
+        && !before.is_empty()
+    {
+        if prev.para == cur_tok.para {
+            before.push(' ');
+        } else {
+            before.push_str(" ¶ ");
+        }
+    }
+
+    let mut after = String::new();
+    for i in (cur_pos + 1)..right_end {
+        let Some(tok) = tokens.get(i) else { continue };
+        let prev_para = if i == cur_pos + 1 {
+            cur_tok.para
+        } else {
+            tokens.get(i - 1).map_or(tok.para, |p| p.para)
+        };
+        if prev_para == tok.para {
+            after.push(' ');
+        } else {
+            after.push_str(" ¶ ");
+        }
+        after.push_str(&tok.text);
+    }
+
+    Some((before, cur_tok.text.clone(), after))
+}
+
+fn draw_rsvp_pause_context(frame: &mut Frame, app: &App, area: Rect) {
+    let width = usize::from(area.width);
+    if width < 6 || area.height == 0 {
+        return;
+    }
+    let Some((before, cur, after)) = rsvp_context_window(app) else {
+        return;
+    };
+    let theme = app.theme();
+    let cur_w = UnicodeWidthStr::width(cur.as_str());
+    if cur_w >= width {
+        let shown = fit_right_head(&cur, width);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                shown,
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            )))
+            .alignment(Alignment::Center),
+            area,
+        );
+        return;
+    }
+
+    let rem = width - cur_w;
+    let raw_before_w = UnicodeWidthStr::width(before.as_str());
+    let raw_after_w = UnicodeWidthStr::width(after.as_str());
+    let (left_budget, right_budget) = if raw_before_w + raw_after_w <= rem {
+        (raw_before_w, raw_after_w)
+    } else {
+        let half = rem / 2;
+        if raw_before_w < half {
+            (raw_before_w, rem - raw_before_w)
+        } else if raw_after_w < rem - half {
+            (rem - raw_after_w, raw_after_w)
+        } else {
+            (half, rem - half)
+        }
+    };
+
+    let left = fit_left_tail(&before, left_budget);
+    let right = fit_right_head(&after, right_budget);
+    let used = UnicodeWidthStr::width(left.as_str())
+        + cur_w
+        + UnicodeWidthStr::width(right.as_str());
+    let outer_pad = width.saturating_sub(used) / 2;
+
+    let muted = Style::default().fg(theme.muted);
+    let focus = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::raw(" ".repeat(outer_pad)),
+            Span::styled(left, muted),
+            Span::styled(cur, focus),
+            Span::styled(right, muted),
+        ])),
+        area,
+    );
+}
+
 fn draw_rsvp(frame: &mut Frame, app: &App, area: Rect) {
     let theme = app.theme();
     let word = app
         .rsvp_words
         .get(app.rsvp_idx)
         .map_or("", |(w, _, _, _)| w.as_str());
-    let orp = rsvp_orp(word.chars().count());
+    let orp = rsvp_orp_index(word);
+    let pivot_col = rsvp_pivot_col(area.width);
 
     let font = bigfont::for_size(app.config.rsvp_font, area.height);
     let word_rows = font.map_or(1, bigfont::Font::cell_rows);
-    let [_, top_guide, word_area, bot_guide, _, footer_area] = Layout::default()
+    let [top_pad, top_guide, word_area, bot_guide, bot_pad, footer_area] = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(0),
@@ -1359,39 +1725,58 @@ fn draw_rsvp(frame: &mut Frame, app: &App, area: Rect) {
         ])
         .areas(area);
 
-    let rendered_big =
-        font.and_then(|font| draw_rsvp_big_word(frame, app, font, word, orp, word_area));
-    let guide_col = rendered_big.unwrap_or_else(|| {
+    let total = app.rsvp_words.len();
+    let pct = if total <= 1 {
+        100
+    } else {
+        (app.rsvp_idx * 100) / (total - 1)
+    };
+    let progress_cols = if total <= 1 {
+        usize::from(area.width)
+    } else {
+        (app.rsvp_idx * usize::from(area.width)) / (total - 1)
+    };
+
+    if !app.rsvp_playing {
+        if bot_pad.height >= 1 {
+            if top_pad.height >= 1 {
+                draw_rsvp_header(frame, app, pct, Rect { height: 1, ..top_pad });
+            }
+            draw_rsvp_pause_context(frame, app, Rect { height: 1, ..bot_pad });
+        } else if top_pad.height >= 1 {
+            draw_rsvp_pause_context(frame, app, Rect { height: 1, ..top_pad });
+        }
+    } else if top_pad.height >= 1 {
+        draw_rsvp_header(frame, app, pct, Rect { height: 1, ..top_pad });
+    }
+
+    draw_rsvp_rail(frame, top_guide, pivot_col, Some(progress_cols), '▼', &theme);
+
+    let rendered_big = font
+        .is_some_and(|f| draw_rsvp_big_word(frame, app, f, word, orp, pivot_col, word_area));
+    if !rendered_big {
         // Normal-size text: centered vertically within the word area.
         let mid = Rect {
             y: word_area.y + word_area.height / 2,
             height: word_area.height.min(1),
             ..word_area
         };
-        draw_rsvp_small_word(frame, app, word, orp, mid)
-    });
+        draw_rsvp_small_word(frame, app, word, orp, pivot_col, mid);
+    }
 
-    let guide_pad = " ".repeat(guide_col);
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            format!("{guide_pad}▼"),
-            Style::default().fg(theme.muted),
-        ))),
-        top_guide,
-    );
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            format!("{guide_pad}▲"),
-            Style::default().fg(theme.muted),
-        ))),
-        bot_guide,
-    );
+    draw_rsvp_rail(frame, bot_guide, pivot_col, None, '▲', &theme);
 
-    let state_label = if app.rsvp_playing { "PLAY" } else { "PAUSE" };
-    let default_status = format!(
-        " [{state_label}] {}WPM f/x:wpm z/c:±10 s:size r:exit",
-        app.config.wpm
-    );
+    let default_status = if app.rsvp_playing {
+        format!(
+            " [>] {}wpm {pct}% f/x:spd z/c:sent s:sz r:exit",
+            app.config.wpm
+        )
+    } else {
+        format!(
+            " [||] {}wpm {pct}% z/c:±1 f/x:spd s:sz r:exit",
+            app.config.wpm
+        )
+    };
     frame.render_widget(
         Paragraph::new(status_bar_text(app, default_status))
             .style(Style::default().bg(theme.status_bg).fg(theme.status_fg)),
@@ -1399,9 +1784,15 @@ fn draw_rsvp(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-/// Single-line RSVP word with the focus character at a fixed pivot column.
-/// Returns the pivot column (relative to `area.x`).
-fn draw_rsvp_small_word(frame: &mut Frame, app: &App, word: &str, orp: usize, area: Rect) -> usize {
+/// Single-line RSVP word with the focus character aligned on `pivot_col`.
+fn draw_rsvp_small_word(
+    frame: &mut Frame,
+    app: &App,
+    word: &str,
+    orp: usize,
+    pivot_col: usize,
+    area: Rect,
+) {
     let theme = app.theme();
     let chars: Vec<char> = word.chars().collect();
     let prefix: String = chars
@@ -1418,9 +1809,12 @@ fn draw_rsvp_small_word(frame: &mut Frame, app: &App, word: &str, orp: usize, ar
         .iter()
         .collect();
 
-    let pivot_col = ((area.width as usize) * 2 / 5).max(4);
     let prefix_w = UnicodeWidthStr::width(prefix.as_str());
-    let left_pad = pivot_col.saturating_sub(prefix_w);
+    let total_w = prefix_w
+        + UnicodeWidthStr::width(focus.as_str())
+        + UnicodeWidthStr::width(suffix.as_str());
+    let max_pad = usize::from(area.width).saturating_sub(total_w);
+    let left_pad = pivot_col.saturating_sub(prefix_w).min(max_pad);
 
     let line = Line::from(vec![
         Span::raw(" ".repeat(left_pad)),
@@ -1434,38 +1828,47 @@ fn draw_rsvp_small_word(frame: &mut Frame, app: &App, word: &str, orp: usize, ar
         Span::styled(suffix, Style::default().fg(theme.fg)),
     ]);
     frame.render_widget(Paragraph::new(line), area);
-    pivot_col
 }
 
 /// Horizontal placement of a big word, in sub-pixel columns.
-/// Keeps the focus glyph centered on the pivot when the word fits there; otherwise shifts
-/// the word just enough to fit. Returns `(origin, focus_center)` or `None` if too wide.
-fn rsvp_big_placement(raster: &bigfont::Raster, orp: usize, avail: usize) -> Option<(usize, usize)> {
+/// Keeps the focus glyph centered on the fixed `pivot_col` reticle when the word fits there;
+/// otherwise shifts the word just enough to fit. Returns `origin` or `None` if too wide.
+fn rsvp_big_placement(
+    raster: &bigfont::Raster,
+    orp: usize,
+    avail: usize,
+    pivot_col: usize,
+) -> Option<usize> {
     let total = raster.width();
     if total > avail {
         return None;
     }
     let (fx, fw) = raster.glyphs.get(orp).copied().unwrap_or((0, 0));
     let focus_center = fx + fw / 2;
-    let pivot = avail * 2 / 5;
-    let origin = pivot.saturating_sub(focus_center).min(avail - total);
-    Some((origin, origin + focus_center))
+    let pivot_sub = (pivot_col * 2 + 1).min(avail.saturating_sub(1));
+    let origin = pivot_sub.saturating_sub(focus_center).min(avail - total);
+    Some(origin)
 }
 
-/// Draw `word` in the big quadrant font. Returns the guide column (relative to `area.x`),
-/// or `None` if the word can't be shown big (unsupported characters or too wide).
+/// Draw `word` in the big quadrant font. Returns `false` if the word can't be shown big
+/// (unsupported characters or too wide).
 fn draw_rsvp_big_word(
     frame: &mut Frame,
     app: &App,
     font: &bigfont::Font,
     word: &str,
     orp: usize,
+    pivot_col: usize,
     area: Rect,
-) -> Option<usize> {
+) -> bool {
     let theme = app.theme();
     let avail = usize::from(area.width) * 2;
-    let raster = font.rasterize_fit(word, avail)?;
-    let (origin, focus_center) = rsvp_big_placement(&raster, orp, avail)?;
+    let Some(raster) = font.rasterize_fit(word, avail) else {
+        return false;
+    };
+    let Some(origin) = rsvp_big_placement(&raster, orp, avail, pivot_col) else {
+        return false;
+    };
 
     let normal = Style::default().fg(theme.fg);
     let focus = Style::default().fg(theme.accent);
@@ -1501,7 +1904,7 @@ fn draw_rsvp_big_word(
             }
         }
     }
-    Some(focus_center / 2)
+    true
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
@@ -1600,6 +2003,88 @@ mod tests {
             app.set_toast("Bookmarked!");
             assert!(term.draw(|f| draw(f, &mut app)).is_ok());
             app.config.zen_mode = false;
+        }
+    }
+
+    #[test]
+    fn rsvp_orp_ignores_leading_and_trailing_punctuation() {
+        assert_eq!(rsvp_orp_index("\u{201C}I\u{201D}"), 1);
+        assert_eq!(rsvp_orp_index("\u{201C}Nevermore.\u{201D}"), 3);
+        assert_eq!(rsvp_orp_index("(a)"), 1);
+        assert_eq!(rsvp_orp_index("\u{2014}the"), 2);
+        assert_eq!(rsvp_orp_index("hello"), 1);
+        assert_eq!(rsvp_orp_index("\u{2014}"), 0);
+    }
+
+    fn row_text(buf: &ratatui::buffer::Buffer, y: u16, width: u16) -> String {
+        (0..width)
+            .filter_map(|x| buf.cell((x, y)).map(ratatui::buffer::Cell::symbol))
+            .collect()
+    }
+
+    #[test]
+    fn rsvp_reticle_locked_and_pause_context_fits_45x10() {
+        use crate::config::RsvpFont;
+
+        let mut app = App::new_in_memory(Config::default(), AppState::default());
+        app.mode = ScreenMode::Rsvp;
+        app.rsvp_words = vec![
+            ("Once".to_string(), 0, 0, 0),
+            ("upon".to_string(), 0, 0, 5),
+            ("supercalifragilistic".to_string(), 0, 0, 10),
+            ("midnight".to_string(), 0, 0, 31),
+        ];
+        let pivot = rsvp_pivot_col(45);
+        assert_eq!(pivot, 18);
+
+        for font in [RsvpFont::Small, RsvpFont::Medium, RsvpFont::Large] {
+            for &word_idx in &[0usize, 2usize] {
+                for &playing in &[true, false] {
+                    app.config.rsvp_font = font;
+                    app.rsvp_idx = word_idx;
+                    app.rsvp_playing = playing;
+                    let backend = TestBackend::new(45, 10);
+                    let Ok(mut term) = Terminal::new(backend);
+                    assert!(term.draw(|f| draw(f, &mut app)).is_ok());
+
+                    let buf = term.backend().buffer();
+                    let top_rail_y = (0..10u16)
+                        .find(|&y| row_text(buf, y, 45).contains('▼'));
+                    let bot_rail_y = (0..10u16)
+                        .find(|&y| row_text(buf, y, 45).contains('▲'));
+                    assert!(top_rail_y.is_some());
+                    assert!(bot_rail_y.is_some());
+                    if let (Some(ty), Some(by)) = (top_rail_y, bot_rail_y) {
+                        assert_eq!(
+                            buf.cell((u16::try_from(pivot).unwrap_or(0), ty))
+                                .map(ratatui::buffer::Cell::symbol),
+                            Some("▼")
+                        );
+                        assert_eq!(
+                            buf.cell((u16::try_from(pivot).unwrap_or(0), by))
+                                .map(ratatui::buffer::Cell::symbol),
+                            Some("▲")
+                        );
+                    }
+
+                    let footer = row_text(buf, 9, 45);
+                    assert!(
+                        footer.contains("r:exit"),
+                        "footer clipped for {font:?} playing={playing}: {footer:?}"
+                    );
+
+                    if !playing && word_idx == 2 {
+                        let all_rows: String = (0..9u16)
+                            .map(|y| row_text(buf, y, 45))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        assert!(
+                            all_rows.contains("midnight") || all_rows.contains("upon"),
+                            "missing pause context for {font:?}: {all_rows}"
+                        );
+                    }
+                }
+            }
         }
     }
 }

@@ -56,7 +56,7 @@ fn main() -> io::Result<()> {
         }
 
         let poll_timeout = if app.mode == ScreenMode::Rsvp && app.rsvp_playing {
-            Duration::from_millis(16)
+            app.rsvp_poll_timeout()
         } else if app.esc_hold_start.is_some()
             || app.cat_busy
             || app.dict_busy

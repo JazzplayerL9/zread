@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 pub type Anchor = (usize, usize, usize);
 pub const QUICK_MENU_COUNT: usize = 18;
-pub const HELP_LINE_COUNT: usize = 39;
+pub const HELP_LINE_COUNT: usize = 40;
 const ESC_SHORT_TIMEOUT_MS: u64 = 500;
 const TOAST_DURATION_MS: u64 = 2500;
 
@@ -154,6 +154,7 @@ pub struct App {
     pub rsvp_idx: usize,
     pub rsvp_playing: bool,
     pub rsvp_last_tick: Instant,
+    pub rsvp_ramp_step: u8,
 
     // ESC 3-second hold-to-quit state
     pub esc_hold_start: Option<Instant>,
@@ -255,6 +256,7 @@ impl App {
             rsvp_idx: 0,
             rsvp_playing: false,
             rsvp_last_tick: now,
+            rsvp_ramp_step: 0,
             esc_hold_start: None,
             esc_last_seen: None,
         }
@@ -772,25 +774,58 @@ impl App {
     pub fn rsvp_current_interval(&self) -> Duration {
         let wpm = u64::from(self.config.wpm.max(60));
         let base_ms = 60_000 / wpm;
-        let word = self
-            .rsvp_words
-            .get(self.rsvp_idx)
-            .map_or("", |(w, _, _, _)| w.as_str());
-        let mult_pct: u64 = if word.ends_with(['.', '!', '?'])
-            || word.ends_with(".\"")
-            || word.ends_with("!\"")
-            || word.ends_with("?\"")
-            || word.ends_with(".'")
-        {
-            180
-        } else if word.ends_with([',', ';', ':', '-']) {
-            135
-        } else if word.chars().count() >= 10 {
-            120
-        } else {
-            100
+        let cur = self.rsvp_words.get(self.rsvp_idx);
+        let next = self.rsvp_words.get(self.rsvp_idx + 1);
+        let word = cur.map_or("", |(w, _, _, _)| w.as_str());
+        let core_len = word.chars().filter(|c| c.is_alphanumeric()).count();
+
+        let mut word_pct: u64 = match core_len {
+            0..=2 => 85,
+            3 => 92,
+            4..=6 => 100,
+            7..=9 => 112,
+            10..=12 => 125,
+            _ => 140,
         };
-        Duration::from_millis((base_ms * mult_pct) / 100)
+        if word.chars().any(|c| c.is_ascii_digit()) {
+            word_pct += 15;
+        }
+
+        let (is_chapter_end, is_para_end, is_split_continuation) = match (cur, next) {
+            (Some(c), Some(n)) => (
+                c.1 != n.1,
+                c.1 == n.1 && c.2 != n.2,
+                c.1 == n.1 && c.2 == n.2 && c.3 == n.3,
+            ),
+            _ => (false, false, false),
+        };
+
+        if is_chapter_end {
+            word_pct = word_pct.max(280);
+        } else if is_para_end {
+            word_pct = word_pct.max(220);
+        } else if rsvp_ends_sentence(word) {
+            word_pct = word_pct.max(185);
+        } else if rsvp_ends_clause(word, is_split_continuation) {
+            word_pct = word_pct.max(135);
+        } else if is_split_continuation {
+            word_pct = word_pct.max(115);
+        }
+
+        let ramp_pct: u64 = match self.rsvp_ramp_step {
+            0 => 170,
+            1 => 135,
+            2 => 112,
+            _ => 100,
+        };
+        let total_pct = (word_pct * ramp_pct / 100).min(320);
+        Duration::from_millis((base_ms * total_pct) / 100)
+    }
+
+    pub fn rsvp_poll_timeout(&self) -> Duration {
+        self.rsvp_current_interval()
+            .saturating_sub(self.rsvp_last_tick.elapsed())
+            .min(Duration::from_millis(16))
     }
 
     pub fn start_upload_server(&mut self) {
@@ -1085,17 +1120,24 @@ impl App {
                 redraw = true;
             }
 
-        if self.mode == ScreenMode::Rsvp
-            && self.rsvp_playing
-            && self.rsvp_last_tick.elapsed() >= self.rsvp_current_interval()
-        {
-            self.rsvp_last_tick = Instant::now();
-            if self.rsvp_idx + 1 < self.rsvp_words.len() {
-                self.rsvp_idx += 1;
-            } else {
-                self.rsvp_playing = false;
+        if self.mode == ScreenMode::Rsvp && self.rsvp_playing {
+            let interval = self.rsvp_current_interval();
+            if self.rsvp_last_tick.elapsed() >= interval {
+                let now = Instant::now();
+                let next = self.rsvp_last_tick.checked_add(interval).unwrap_or(now);
+                self.rsvp_last_tick = if now.saturating_duration_since(next) >= interval {
+                    now
+                } else {
+                    next
+                };
+                if self.rsvp_idx + 1 < self.rsvp_words.len() {
+                    self.rsvp_idx += 1;
+                    self.rsvp_ramp_step = self.rsvp_ramp_step.saturating_add(1).min(3);
+                } else {
+                    self.rsvp_playing = false;
+                }
+                redraw = true;
             }
-            redraw = true;
         }
 
         redraw
@@ -2346,6 +2388,7 @@ impl App {
             return;
         }
         self.rsvp_playing = true;
+        self.rsvp_ramp_step = 0;
         self.rsvp_last_tick = Instant::now();
         self.mode = ScreenMode::Rsvp;
     }
@@ -2357,6 +2400,7 @@ impl App {
         if let Some(&(_, ch, para, off)) = self.rsvp_words.get(self.rsvp_idx) {
             self.build_rsvp_words((ch, para, off));
         }
+        self.rsvp_last_tick = Instant::now();
         self.set_toast(format!("RSVP font: {}", self.config.rsvp_font.label()));
     }
 
@@ -2432,13 +2476,111 @@ impl App {
         self.mode = ScreenMode::Reader;
     }
 
+    fn rsvp_is_sentence_start(&self, idx: usize) -> bool {
+        if idx == 0 {
+            return true;
+        }
+        let Some(prev) = self.rsvp_words.get(idx - 1) else {
+            return true;
+        };
+        let Some(cur) = self.rsvp_words.get(idx) else {
+            return false;
+        };
+        prev.1 != cur.1 || prev.2 != cur.2 || rsvp_ends_sentence(&prev.0)
+    }
+
+    fn rsvp_rewind_sentence(&mut self) {
+        if self.rsvp_idx == 0 {
+            return;
+        }
+        let search_floor = self.rsvp_idx.saturating_sub(40);
+        let cur_start = (search_floor..=self.rsvp_idx)
+            .rev()
+            .find(|&i| self.rsvp_is_sentence_start(i));
+        let target = match cur_start {
+            Some(start) if start < self.rsvp_idx.saturating_sub(2) => start,
+            Some(start) if start > 0 => {
+                let prev_floor = start.saturating_sub(41);
+                (prev_floor..start)
+                    .rev()
+                    .find(|&i| self.rsvp_is_sentence_start(i))
+                    .unwrap_or_else(|| start.saturating_sub(15))
+            }
+            Some(start) => start,
+            None => self.rsvp_idx.saturating_sub(15),
+        };
+        self.rsvp_idx = target;
+        self.rsvp_ramp_step = 0;
+        self.rsvp_last_tick = Instant::now();
+    }
+
+    fn rsvp_next_sentence(&mut self) {
+        let last = self.rsvp_words.len().saturating_sub(1);
+        if self.rsvp_idx >= last {
+            return;
+        }
+        let search_end = last.min(self.rsvp_idx + 40);
+        let target = ((self.rsvp_idx + 1)..=search_end)
+            .find(|&i| self.rsvp_is_sentence_start(i))
+            .unwrap_or_else(|| (self.rsvp_idx + 15).min(last));
+        self.rsvp_idx = target;
+        self.rsvp_ramp_step = 0;
+        self.rsvp_last_tick = Instant::now();
+    }
+
+    fn rsvp_paragraph_start(&self, idx: usize) -> usize {
+        let Some(&(_, ch, para, _)) = self.rsvp_words.get(idx) else {
+            return idx;
+        };
+        let mut start = idx;
+        while let Some(prev_idx) = start.checked_sub(1)
+            && let Some(&(_, pch, ppara, _)) = self.rsvp_words.get(prev_idx)
+            && pch == ch
+            && ppara == para
+        {
+            start = prev_idx;
+        }
+        start
+    }
+
+    fn rsvp_prev_paragraph(&mut self) {
+        let cur_start = self.rsvp_paragraph_start(self.rsvp_idx);
+        self.rsvp_idx = if self.rsvp_idx > cur_start {
+            cur_start
+        } else if let Some(prev_end) = cur_start.checked_sub(1) {
+            self.rsvp_paragraph_start(prev_end)
+        } else {
+            0
+        };
+        self.rsvp_ramp_step = 0;
+        self.rsvp_last_tick = Instant::now();
+    }
+
+    fn rsvp_next_paragraph(&mut self) {
+        let Some(&(_, ch, para, _)) = self.rsvp_words.get(self.rsvp_idx) else {
+            return;
+        };
+        if let Some(next_idx) = ((self.rsvp_idx + 1)..self.rsvp_words.len()).find(|&i| {
+            self.rsvp_words
+                .get(i)
+                .is_some_and(|&(_, nch, npara, _)| nch != ch || npara != para)
+        }) {
+            self.rsvp_idx = next_idx;
+            self.rsvp_ramp_step = 0;
+            self.rsvp_last_tick = Instant::now();
+        }
+    }
+
     fn handle_rsvp_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('r' | 'q') => self.exit_rsvp(),
             KeyCode::Char('s') => self.cycle_rsvp_font(),
             KeyCode::Char(' ') => {
                 self.rsvp_playing = !self.rsvp_playing;
-                self.rsvp_last_tick = Instant::now();
+                if self.rsvp_playing {
+                    self.rsvp_ramp_step = 0;
+                    self.rsvp_last_tick = Instant::now();
+                }
             }
             KeyCode::Char('+' | '=' | 'f') | KeyCode::Up => {
                 self.config.wpm = (self.config.wpm + 20).min(800);
@@ -2449,15 +2591,50 @@ impl App {
                 self.save_config();
             }
             KeyCode::Left | KeyCode::Char('z' | 'b') => {
-                self.rsvp_idx = self.rsvp_idx.saturating_sub(10);
+                if self.rsvp_playing {
+                    self.rsvp_rewind_sentence();
+                } else {
+                    self.rsvp_idx = self.rsvp_idx.saturating_sub(1);
+                }
             }
             KeyCode::Right | KeyCode::Char('c' | 'n') => {
-                self.rsvp_idx =
-                    (self.rsvp_idx + 10).min(self.rsvp_words.len().saturating_sub(1));
+                if self.rsvp_playing {
+                    self.rsvp_next_sentence();
+                } else {
+                    self.rsvp_idx =
+                        (self.rsvp_idx + 1).min(self.rsvp_words.len().saturating_sub(1));
+                }
             }
+            KeyCode::Char('[') => self.rsvp_prev_paragraph(),
+            KeyCode::Char(']') => self.rsvp_next_paragraph(),
             _ => {}
         }
     }
+}
+
+fn trim_rsvp_closing_punct(word: &str) -> &str {
+    word.trim_end_matches(['"', '\'', '\u{201D}', '\u{2019}', '\u{00BB}', ')', ']', '}', '*', '_'])
+}
+
+pub(crate) fn rsvp_ends_sentence(word: &str) -> bool {
+    let trimmed = trim_rsvp_closing_punct(word);
+    if trimmed.ends_with(['!', '?', '\u{2026}']) {
+        return true;
+    }
+    let Some(stem) = trimmed.strip_suffix('.') else {
+        return false;
+    };
+    let clean = stem.trim_start_matches(['"', '\'', '\u{201C}', '\u{2018}', '(', '[']);
+    !matches!(
+        clean.to_ascii_lowercase().as_str(),
+        "mr" | "mrs" | "ms" | "dr" | "st" | "prof"
+    )
+}
+
+fn rsvp_ends_clause(word: &str, is_split_continuation: bool) -> bool {
+    let trimmed = trim_rsvp_closing_punct(word);
+    trimmed.ends_with([',', ';', ':', '\u{2014}', '\u{2013}'])
+        || (!is_split_continuation && trimmed.ends_with('-'))
 }
 
 #[cfg(test)]
@@ -2759,5 +2936,96 @@ mod tests {
         app.ensure_layout(40, 10);
         assert_eq!(app.current_page, 3);
         assert_eq!(app.current_anchor(), Some(expected_anchor));
+    }
+
+    #[test]
+    fn rsvp_pacing_punctuation_paragraphs_chapters_and_ramp() {
+        let mut app = App::new_in_memory(Config::default(), AppState::default());
+        app.config.wpm = 300; // base_ms = 200ms
+        app.rsvp_ramp_step = 3; // steady state
+        app.rsvp_words = vec![
+            ("word".to_string(), 0, 0, 0),            // 4 chars plain -> 200ms
+            ("\u{201C}Nevermore.\u{201D}".to_string(), 0, 0, 5), // curly quote sentence -> >= 370ms
+            ("Mr.".to_string(), 0, 0, 17),            // abbrev -> NOT sentence end -> 170ms (2 alphanumeric chars)
+            ("dash\u{2014}".to_string(), 0, 0, 21),   // em-dash clause -> 270ms
+            ("paraend".to_string(), 0, 0, 27),        // next is para 1 -> 440ms
+            ("1984".to_string(), 0, 1, 0),            // numeric + next is ch 1 -> chapter end >= 560ms
+            ("fin".to_string(), 1, 0, 0),             // last word (3 chars) -> 184ms
+        ];
+
+        app.rsvp_idx = 0;
+        assert_eq!(app.rsvp_current_interval(), Duration::from_millis(200));
+
+        app.rsvp_idx = 1;
+        assert!(app.rsvp_current_interval() >= Duration::from_millis(370));
+
+        app.rsvp_idx = 2;
+        assert!(!rsvp_ends_sentence("Mr."));
+        assert_eq!(app.rsvp_current_interval(), Duration::from_millis(170));
+
+        app.rsvp_idx = 3;
+        assert_eq!(app.rsvp_current_interval(), Duration::from_millis(270));
+
+        app.rsvp_idx = 4;
+        assert_eq!(app.rsvp_current_interval(), Duration::from_millis(440));
+
+        app.rsvp_idx = 5;
+        assert_eq!(app.rsvp_current_interval(), Duration::from_millis(560));
+
+        // Warm-up ramp slows the first 3 steps and reaches steady state at step 3
+        app.rsvp_idx = 0;
+        app.rsvp_ramp_step = 0;
+        let step0 = app.rsvp_current_interval();
+        app.rsvp_ramp_step = 1;
+        let step1 = app.rsvp_current_interval();
+        app.rsvp_ramp_step = 2;
+        let step2 = app.rsvp_current_interval();
+        app.rsvp_ramp_step = 3;
+        let step3 = app.rsvp_current_interval();
+        assert!(step0 > step1 && step1 > step2 && step2 > step3);
+    }
+
+    #[test]
+    fn rsvp_navigation_sentence_paragraph_and_paused_step() {
+        let mut app = App::new_in_memory(Config::default(), AppState::default());
+        app.mode = ScreenMode::Rsvp;
+        app.rsvp_playing = true;
+        app.rsvp_words = vec![
+            ("One".to_string(), 0, 0, 0),
+            ("two".to_string(), 0, 0, 4),
+            ("three".to_string(), 0, 0, 8),
+            ("end.".to_string(), 0, 0, 14),
+            ("Second".to_string(), 0, 0, 19),
+            ("sentence".to_string(), 0, 0, 26),
+            ("goes".to_string(), 0, 0, 35),
+            ("here.".to_string(), 0, 0, 40),
+            ("Next".to_string(), 0, 1, 0),
+            ("para.".to_string(), 0, 1, 5),
+        ];
+
+        // Mid-second sentence -> rewind goes to start of second sentence (idx 4)
+        app.rsvp_idx = 7;
+        app.handle_key(key(KeyCode::Char('z')));
+        assert_eq!(app.rsvp_idx, 4);
+
+        // Pressing z again near start rewinds to first sentence (idx 0)
+        app.handle_key(key(KeyCode::Char('z')));
+        assert_eq!(app.rsvp_idx, 0);
+
+        // Next sentence advances to idx 4, then idx 8
+        app.handle_key(key(KeyCode::Char('c')));
+        assert_eq!(app.rsvp_idx, 4);
+        app.handle_key(key(KeyCode::Char(']')));
+        assert_eq!(app.rsvp_idx, 8);
+        app.handle_key(key(KeyCode::Char('[')));
+        assert_eq!(app.rsvp_idx, 0);
+
+        // Paused stepping moves 1 word at a time
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert!(!app.rsvp_playing);
+        app.handle_key(key(KeyCode::Char('c')));
+        assert_eq!(app.rsvp_idx, 1);
+        app.handle_key(key(KeyCode::Char('z')));
+        assert_eq!(app.rsvp_idx, 0);
     }
 }

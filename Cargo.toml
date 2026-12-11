@@ -1,6 +1,6 @@
 [package]
 name = "zread"
-version = "0.4.5"
+version = "0.4.6"
 edition = "2024"
 description = "Lightweight TUI e-reader for Cardputer Zero"
 license = "MIT"
